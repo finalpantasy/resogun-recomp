@@ -684,6 +684,11 @@ static void announce_mapped_locked(const void *address, uint64_t size) {
 }
 /* Places a host mapping; with MAP_FIXED it replaces what the guest had there. Callers that map
  * memory the GPU can see with MAP_FIXED call retire_fixed first. */
+/* guest_out: guest memory is read and written only outside the region lock. A guest page the GPU
+ * tracks is write-protected (read-protected while a readback is pending), so touching it faults;
+ * the fault handler waits for GPU locks whose holders call read_lock functions (gpu_protect,
+ * is_mapped, region, read_backing, write_backing), and a thread holding the region lock there
+ * would wait on threads that wait for it. Locked code works on locals; callers copy them out. */
 static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t alignment,
                      int kind, int type, uint64_t phys) {
     uintptr_t address=(uintptr_t)*inout;
@@ -806,9 +811,10 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
         }
         if (!overlap) break;
     }
-    blocks[slot] = (Block){start, size, type, 1}; *out = (int64_t)start;
+    blocks[slot] = (Block){start, size, type, 1};
     ++allocations; live_bytes += size;
     write_unlock();
+    *out = (int64_t)start; /* after the unlock: see guest_out */
     if (runtime_verbose()) printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
     return 0;
 }
@@ -831,19 +837,20 @@ static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags,
     return result;
 }
 static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
-    void *fixed=out ? *out : NULL;
+    void *fixed=out ? *out : NULL, *where=fixed, **local=out ? &where : NULL; /* see guest_out */
     read_lock();
-    int32_t refused=direct_map_refused_locked(out,size,prot,physical,alignment);
+    int32_t refused=direct_map_refused_locked(local,size,prot,physical,alignment);
     read_unlock();
     int retired=!refused && retire_fixed(fixed,size,flags);
     write_lock();
     size_t replaced=fixed_replaced;
-    int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
+    int32_t result=map_direct_locked(local,size,prot,flags,physical,alignment);
     replaced=fixed_replaced-replaced;
     if (result && retired) announce_mapped_locked(fixed,size);
     write_unlock();
+    if (!result) *out=where;
     flush_hooks();
-    if (!result && runtime_verbose()) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x%s\n", *out, size, prot,
+    if (!result && runtime_verbose()) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x%s\n", where, size, prot,
                         replaced ? " (over a mapping)" : "");
     return result;
 }
@@ -998,17 +1005,18 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     return result;
 }
 static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
-    void *fixed=inout ? *inout : NULL;
+    void *fixed=inout ? *inout : NULL, *where=fixed, **local=inout ? &where : NULL; /* see guest_out */
     read_lock();
-    int32_t refused=flexible_map_refused_locked(inout,size,prot);
+    int32_t refused=flexible_map_refused_locked(local,size,prot);
     read_unlock();
     int retired=!refused && retire_fixed(fixed,size,flags);
     write_lock();
-    int32_t result=map_flexible_locked(inout,size,prot,flags);
+    int32_t result=map_flexible_locked(local,size,prot,flags);
     if (result && retired) announce_mapped_locked(fixed,size);
     write_unlock();
+    if (!result) *inout=where;
     flush_hooks();
-    if (!result) printf("Runtime: mapped flexible memory %p, size=%" PRIu64 ", prot=0x%x\n", *inout, size, prot);
+    if (!result) printf("Runtime: mapped flexible memory %p, size=%" PRIu64 ", prot=0x%x\n", where, size, prot);
     else fprintf(stderr,"Runtime: flexible map of %" PRIu64 " bytes failed (0x%x), in use=%" PRIu64 "\n",
                  size, (unsigned)result, flexible_bytes);
     return result;
@@ -1019,14 +1027,16 @@ static ABI int32_t map_flexible_named(void **inout, uint64_t size, int prot, int
 static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
     if (!inout || !size || size%PAGE || !valid_alignment(alignment)) return INVALID;
+    void *where=*inout; /* see guest_out */
     write_lock();
-    if ((flags & MAP_FIXED_FLAG) && overlaps((uintptr_t)*inout,(uintptr_t)*inout+size,0)) {
+    if ((flags & MAP_FIXED_FLAG) && overlaps((uintptr_t)where,(uintptr_t)where+size,0)) {
         write_unlock();
         return NO_MEMORY;
     }
-    int32_t result=place(inout,size,0,flags,alignment,KIND_RESERVED,0,0);
+    int32_t result=place(&where,size,0,flags,alignment,KIND_RESERVED,0,0);
     write_unlock();
-    if (!result && runtime_verbose()) printf("Runtime: reserved virtual range %p, size=%" PRIu64 "\n",*inout,size);
+    if (!result) *inout=where;
+    if (!result && runtime_verbose()) printf("Runtime: reserved virtual range %p, size=%" PRIu64 "\n",where,size);
     return result;
 }
 /* POSIX mmap (shadPS4 posix_mmap): MAP_ANON (0x1000) takes memory from the flexible pool.
@@ -1103,14 +1113,16 @@ static ABI int32_t virtual_query(const void *address, int flags, VirtualQueryInf
     size_t i=vma_index((uintptr_t)address);
     if (i==vma_count || (vmas[i].start>(uintptr_t)address && !(flags & 1))) { read_unlock(); return ACCESS; }
     Vma v=vmas[i];
-    memset(info,0,sizeof(*info));
-    info->start=v.start; info->end=v.end;
-    info->offset=v.kind==KIND_DIRECT ? v.phys : 0;
-    info->protection=v.prot; info->memory_type=v.type;
-    info->flags=(v.kind==KIND_FLEXIBLE ? 1u : 0) | (v.kind==KIND_DIRECT ? 2u : 0) | (v.kind!=KIND_RESERVED ? 16u : 0);
-    strcpy(info->name,v.kind==KIND_RESERVED ? "reserved" : v.kind==KIND_DIRECT ? "direct" : "flexible");
     ++queries;
     read_unlock();
+    VirtualQueryInfo local; /* filled after the unlock: see guest_out */
+    memset(&local,0,sizeof(local));
+    local.start=v.start; local.end=v.end;
+    local.offset=v.kind==KIND_DIRECT ? v.phys : 0;
+    local.protection=v.prot; local.memory_type=v.type;
+    local.flags=(v.kind==KIND_FLEXIBLE ? 1u : 0) | (v.kind==KIND_DIRECT ? 2u : 0) | (v.kind!=KIND_RESERVED ? 16u : 0);
+    strcpy(local.name,v.kind==KIND_RESERVED ? "reserved" : v.kind==KIND_DIRECT ? "direct" : "flexible");
+    memcpy(info,&local,sizeof(local));
     return 0;
 }
 /* The allocated block holding `offset`; with flag 1 (SCE_KERNEL_DMQ_FIND_NEXT) the first block at
