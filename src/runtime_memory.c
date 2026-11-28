@@ -539,10 +539,12 @@ static void hook_order_leave(int held) {
     hooks_running=0; hook_order_unlock();
 }
 /* Drops the late UNMAPs in pending[before, pending_count) that an early notice already gave:
- * those inside a range told early that no entry in pending[0, before) touches. Those entries run
+ * those inside a range told early that no MAP in pending[0, before) touches. Those entries run
  * first (other threads queued them while this one held hook_order, or they wait behind the hook
- * this thread runs in), so a late UNMAP they touch has to stay behind them: a MAP of the range
- * queued meanwhile would otherwise leave the GPU mapping memory that is gone. */
+ * this thread runs in), so a late UNMAP has to stay behind a MAP of its range queued meanwhile,
+ * or the GPU would keep mapping memory that is gone. An INVALIDATE or UNMAP there leaves the
+ * GPU without the range (InvalidateMemory skips memory the GPU has not mapped), so the late
+ * UNMAP would only repeat the early one. */
 static void drop_told_unmaps_locked(const PendingHook *told, size_t told_count, size_t before) {
     size_t kept=before;
     for (size_t i=before; i<pending_count; ++i) {
@@ -551,7 +553,8 @@ static void drop_told_unmaps_locked(const PendingHook *told, size_t told_count, 
         for (size_t t=0; h.kind==HOOK_UNMAP && t<told_count && !drop; ++t)
             drop=h.address>=told[t].address && h.address+h.size<=told[t].address+told[t].size;
         for (size_t j=0; drop && j<before; ++j)
-            if (pending[j].address<h.address+h.size && h.address<pending[j].address+pending[j].size) drop=0;
+            if (pending[j].kind==HOOK_MAP && pending[j].address<h.address+h.size &&
+                h.address<pending[j].address+pending[j].size) drop=0;
         if (!drop) pending[kept++]=h;
     }
     pending_count=kept;
@@ -862,7 +865,8 @@ static ABI int32_t direct_unmap(void *address, uint64_t size) {
     /* The GPU forgets the range before it disappears (as shadPS4's early GPU unmap), with
      * hook_order held until the queue has run (drop_told_unmaps_locked). */
     const uintptr_t start=(uintptr_t)address;
-    const int early=hook_unmap && !exclusive_depth && !(start%PAGE) && size;
+    if (start%PAGE || !size || start+align_up(size,PAGE)<=start) return INVALID; /* or it wraps */
+    const int early=hook_unmap && !exclusive_depth;
     const PendingHook told={HOOK_UNMAP,start,early ? align_up(size,PAGE) : 0};
     const int held=early ? hook_order_enter() : 0;
     if (early) hook_unmap(told.address,told.size);
