@@ -29,14 +29,29 @@ static uintptr_t raced_at;
 static int raced_map = -1;
 static unsigned char *raced_new;
 static uintptr_t last_map_at; static uint64_t last_map_size;
-static void on_map(uintptr_t address, uint64_t size) { last_map_at = address; last_map_size = size; ++maps; }
+static void watch_note(uintptr_t address, uint64_t size, int mapped);
+static void on_map(uintptr_t address, uint64_t size) { last_map_at = address; last_map_size = size; ++maps; watch_note(address, size, 1); }
 /* With steal set, another thread releases the second page of the range while the GPU hears of the
  * release, so the release itself then fails. */
 static int steal; static int64_t steal_phys;
+/* With queue_map set, another thread maps memory at the address while the GPU hears of the
+ * release: its MAP waits in the queue for hook_order, which the releasing thread holds. */
+static int queue_map;
+/* The GPU's view of the page at watch, as its mapped set: every MAP and UNMAP in the order they run. */
+static uintptr_t watch; static int watch_mapped;
+static void watch_note(uintptr_t address, uint64_t size, int mapped) {
+    if (watch >= address && watch - address < size) watch_mapped = mapped;
+}
 static void on_unmap(uintptr_t address, uint64_t size) {
     ++unmaps;
+    watch_note(address, size, 0);
     size_t i = vma_index(address);
     if (!(i < vma_count && vmas[i].start <= address)) still_mapped_when_told = 0;
+    if (queue_map) {
+        queue_map = 0;
+        write_lock(); queue_hook(HOOK_MAP, address, size); write_unlock();
+        return;
+    }
     if (steal) {
         steal = 0;
         CHECK(direct_release((uint64_t)steal_phys + PAGE, PAGE) == 0);
@@ -116,7 +131,44 @@ int main(void) {
     CHECK(maps == maps_before + 1 && last_map_at == (uintptr_t)p && last_map_size == PAGE);
     CHECK(direct_release((uint64_t)phys, PAGE) == 0);
 
+    /* 5. A MAP of the range queued while the GPU hears of the release runs before the release's
+     *    own late UNMAP, which stays: the GPU ends with the range unmapped, as the table has it. */
+    phys = -1; p = NULL;
+    CHECK(direct_allocate(0, (int64_t)POOL_SIZE, 2 * PAGE, PAGE, 0, &phys) == 0 && phys >= 0);
+    CHECK(direct_map(&p, 2 * PAGE, 3, 0, phys, 0) == 0 && p);
+    watch = (uintptr_t)p; watch_mapped = 1;
+    before = unmaps; maps_before = maps;
+    queue_map = 1;
+    CHECK(direct_release((uint64_t)phys, 2 * PAGE) == 0);
+    CHECK(maps == maps_before + 1 && unmaps == before + 2);
+    CHECK(!watch_mapped);
+
+    /* 6. The same for an unmap (direct_unmap told the GPU early and then dropped every late UNMAP,
+     *    so the queued MAP left the GPU mapping the range). */
+    phys = -1; p = NULL;
+    CHECK(direct_allocate(0, (int64_t)POOL_SIZE, 2 * PAGE, PAGE, 0, &phys) == 0 && phys >= 0);
+    CHECK(direct_map(&p, 2 * PAGE, 3, 0, phys, 0) == 0 && p);
+    watch = (uintptr_t)p; watch_mapped = 1;
+    before = unmaps; maps_before = maps;
+    queue_map = 1;
+    CHECK(direct_unmap(p, 2 * PAGE) == 0);
+    CHECK(maps == maps_before + 1 && unmaps == before + 2);
+    CHECK(!watch_mapped);
+    before = unmaps;
+    CHECK(direct_release((uint64_t)phys, 2 * PAGE) == 0); /* unmapped now: nothing to tell */
+    CHECK(unmaps == before);
+
+    /* 7. Without a queued notification in between, the early notice is the only one. */
+    phys = -1; p = NULL;
+    CHECK(direct_allocate(0, (int64_t)POOL_SIZE, 2 * PAGE, PAGE, 0, &phys) == 0 && phys >= 0);
+    CHECK(direct_map(&p, 2 * PAGE, 3, 0, phys, 0) == 0 && p);
+    before = unmaps;
+    CHECK(direct_unmap(p, 2 * PAGE) == 0);
+    CHECK(unmaps == before + 1);
+    CHECK(direct_release((uint64_t)phys, 2 * PAGE) == 0);
+    CHECK(unmaps == before + 1);
+
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
-    printf("PASS: release tells the GPU before the pages go; raced readback misses new memory\n");
+    printf("PASS: release tells the GPU before the pages go; raced readback misses new memory; a MAP queued meanwhile keeps the late UNMAP\n");
     return 0;
 }

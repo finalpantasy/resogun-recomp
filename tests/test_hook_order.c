@@ -21,15 +21,17 @@ static int failures;
 
 enum { X = 0x10000, X_SIZE = 0x4000 };
 static int mapped = 1;         /* the GPU's view of X, as Rasterizer::mapped_ranges */
-static int map_started, map_flushed;
+static int map_started, map_queued, map_flushed;
 static void nap(long ms) { struct timespec t = {0, ms * 1000000L}; nanosleep(&t, NULL); }
 
 static void on_map(uintptr_t address, uint64_t size) { if (address == X && size == X_SIZE) mapped = 1; }
 /* Another thread maps X again while the GPU's unmap of X is still draining: wait (bounded) for its
- * flush to return, then remove X, as UnmapMemory does after its drain. */
+ * MAP to be queued and its flush to return, then remove X, as UnmapMemory does after its drain.
+ * In order, its flush waits for this unmap, so the second wait runs out (200 ms). */
 static void on_unmap(uintptr_t address, uint64_t size) {
     if (address != X || size != X_SIZE) return;
     __atomic_store_n(&map_started, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 1000 && !__atomic_load_n(&map_queued, __ATOMIC_ACQUIRE); ++i) nap(2);
     for (int i = 0; i < 40 && !__atomic_load_n(&map_flushed, __ATOMIC_ACQUIRE); ++i) nap(5);
     mapped = 0;
 }
@@ -37,8 +39,9 @@ static void on_invalidate(uintptr_t address, uint64_t size) { (void)address; (vo
 
 static void *mapper(void *arg) {
     (void)arg;
-    while (!__atomic_load_n(&map_started, __ATOMIC_ACQUIRE)) nap(1);
+    for (int i = 0; i < 2000 && !__atomic_load_n(&map_started, __ATOMIC_ACQUIRE); ++i) nap(1);
     write_lock(); queue_hook(HOOK_MAP, X, X_SIZE); write_unlock();
+    __atomic_store_n(&map_queued, 1, __ATOMIC_RELEASE);
     flush_hooks();
     __atomic_store_n(&map_flushed, 1, __ATOMIC_RELEASE);
     return NULL;
@@ -51,6 +54,7 @@ int main(void) {
     write_lock(); queue_hook(HOOK_UNMAP, X, X_SIZE); write_unlock();
     flush_hooks();
     pthread_join(thread, NULL);
+    CHECK(__atomic_load_n(&map_started, __ATOMIC_ACQUIRE) && __atomic_load_n(&map_queued, __ATOMIC_ACQUIRE));
     CHECK(mapped); /* the later MAP wins */
 
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
