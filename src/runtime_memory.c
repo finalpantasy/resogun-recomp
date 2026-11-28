@@ -777,11 +777,56 @@ static ABI int32_t direct_unmap(void *address, uint64_t size) {
     return result;
 }
 static ABI int32_t direct_release(uint64_t start, uint64_t size);
+/* The guest ranges that map physical [start,start+size), for the GPU's early unmap (malloc'd;
+ * NULL with *count 0 when there are none or the allocation fails). */
+static PendingHook *released_mappings_locked(uint64_t start, uint64_t size, size_t *count) {
+    PendingHook *out=NULL; size_t n=0, capacity=0;
+    for (size_t i=0; i<vma_count; ++i) {
+        Vma v=vmas[i];
+        uint64_t length=v.end-v.start;
+        if (v.kind!=KIND_DIRECT || v.phys>=start+size || start>=v.phys+length) continue;
+        uint64_t a=v.phys>start ? v.phys : start, b=v.phys+length<start+size ? v.phys+length : start+size;
+        if (n==capacity) {
+            capacity=capacity ? capacity*2 : 8;
+            PendingHook *next=realloc(out,capacity*sizeof(*out));
+            if (!next) { free(out); *count=0; return NULL; }
+            out=next;
+        }
+        out[n++]=(PendingHook){HOOK_UNMAP,v.start+(a-v.phys),b-a};
+    }
+    *count=n;
+    return out;
+}
 static ABI int32_t direct_release(uint64_t start, uint64_t size) {
     if (start % PAGE || size % PAGE) return INVALID;
     if (!size) return 0;
+    /* The GPU forgets the mappings of the released pages before they disappear, as in
+     * direct_unmap. Told afterwards, a readback still pending for them could retire after another
+     * thread mapped new memory at the same address (find_free reuses the first gap) and write
+     * stale GPU bytes into it. Runs without the lock: the GPU's unmap waits for threads that
+     * take it (so never when the caller holds it). */
+    size_t early_count=0; uint64_t generation=0;
+    if (hook_unmap && !exclusive_depth) {
+        read_lock();
+        PendingHook *early=direct_range_allocated(start,size) ? released_mappings_locked(start,size,&early_count) : NULL;
+        generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+        read_unlock();
+        for (size_t i=0; i<early_count; ++i) hook_unmap(early[i].address,early[i].size);
+        free(early);
+    }
     write_lock();
-    if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
+    /* write_lock moved the generation once: more means another thread changed the table in
+     * between, and the GPU hears about this release's mappings again (late) below. */
+    const int told=early_count && __atomic_load_n(&table_generation,__ATOMIC_ACQUIRE)==generation+1;
+    if (!direct_range_allocated(start,size)) {
+        if (early_count) { /* told too early: the GPU gets back what is still mapped */
+            for (size_t i=0; i<vma_count; ++i)
+                if (vmas[i].kind==KIND_DIRECT && vmas[i].phys<start+size && start<vmas[i].phys+(vmas[i].end-vmas[i].start))
+                    queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);
+        }
+        write_unlock(); flush_hooks(); return INVALID;
+    }
+    const size_t before=pending_count;
     /* Mappings of released physical pages disappear with them. */
     for (size_t i=0; i<vma_count;) {
         Vma v=vmas[i];
@@ -794,6 +839,7 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
         }
         ++i;
     }
+    if (told) pending_count=before; /* already notified above */
     for (int i=0; i<LIMIT; ++i) {
         Block *b=&blocks[i];
         if (!b->used || b->start>=start+size || start>=b->start+b->size) continue;
