@@ -805,27 +805,48 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
      * thread mapped new memory at the same address (find_free reuses the first gap) and write
      * stale GPU bytes into it. Runs without the lock: the GPU's unmap waits for threads that
      * take it (so never when the caller holds it). */
-    size_t early_count=0; uint64_t generation=0;
-    if (hook_unmap && !exclusive_depth) {
-        read_lock();
-        PendingHook *early=direct_range_allocated(start,size) ? released_mappings_locked(start,size,&early_count) : NULL;
-        generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
-        read_unlock();
-        for (size_t i=0; i<early_count; ++i) hook_unmap(early[i].address,early[i].size);
-        free(early);
-    }
-    write_lock();
-    /* write_lock moved the generation once: more means another thread changed the table in
-     * between, and the GPU hears about this release's mappings again (late) below. */
-    const int told=early_count && __atomic_load_n(&table_generation,__ATOMIC_ACQUIRE)==generation+1;
-    if (!direct_range_allocated(start,size)) {
-        if (early_count) { /* told too early: the GPU gets back what is still mapped */
-            for (size_t i=0; i<vma_count; ++i)
-                if (vmas[i].kind==KIND_DIRECT && vmas[i].phys<start+size && start<vmas[i].phys+(vmas[i].end-vmas[i].start))
-                    queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);
+    PendingHook *early=NULL; size_t early_count=0, told_count=0; /* every range told so far */
+    int told=0;
+    for (int attempt=0;; ++attempt) {
+        uint64_t generation=0;
+        size_t count=0;
+        if (hook_unmap && !exclusive_depth) {
+            read_lock();
+            PendingHook *now=direct_range_allocated(start,size) ? released_mappings_locked(start,size,&count) : NULL;
+            generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+            read_unlock();
+            for (size_t i=0; i<count; ++i) hook_unmap(now[i].address,now[i].size);
+            if (count) {
+                PendingHook *all=realloc(early,(told_count+count)*sizeof(*all));
+                if (all) { memcpy(all+told_count,now,count*sizeof(*now)); early=all; told_count+=count; }
+                else fputs("Runtime: direct_release lost track of GPU ranges told early (out of memory)\n",stderr);
+            }
+            free(now);
         }
+        early_count=count;
+        write_lock();
+        /* write_lock moved the generation once: more means another thread changed the table in
+         * between, so the mappings told may not be the ones released now. Tell the GPU again
+         * (still early) a few times before falling back to the late notice below. */
+        told=early_count && __atomic_load_n(&table_generation,__ATOMIC_ACQUIRE)==generation+1;
+        if (told || !early_count || attempt==2) break;
+        write_unlock();
+    }
+    if (!direct_range_allocated(start,size)) {
+        /* Another thread released some of the pages in between, so this release fails. The GPU
+         * gets back the parts of the ranges told above that are still mapped direct memory. */
+        for (size_t e=0; e<told_count; ++e) {
+            uintptr_t lo=early[e].address, hi=lo+early[e].size;
+            for (size_t i=vma_index(lo); i<vma_count && vmas[i].start<hi; ++i)
+                if (vmas[i].kind==KIND_DIRECT) {
+                    uintptr_t x=vmas[i].start>lo ? vmas[i].start : lo, y=vmas[i].end<hi ? vmas[i].end : hi;
+                    queue_hook(HOOK_MAP,x,y-x);
+                }
+        }
+        free(early);
         write_unlock(); flush_hooks(); return INVALID;
     }
+    free(early);
     const size_t before=pending_count;
     /* Mappings of released physical pages disappear with them. */
     for (size_t i=0; i<vma_count;) {

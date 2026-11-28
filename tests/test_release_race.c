@@ -1,8 +1,11 @@
 /* direct_release (sceKernelReleaseDirectMemory) over mapped pages: the GPU hears of the unmap while
  * the old mapping is still in place, so a pending readback that retires during the GPU's unmap
  * lands in the released pages and never in memory another thread maps at the same address.
- * Build: clang -std=c11 -O2 -Wall -Wextra -Werror -pthread -I<wt> -I<wt>/src -DRM_SOURCE='"<path>/runtime_memory.c"'
- *        test_release_race.c <wt>/src/compat_win.c -lbcrypt -lonecore */
+ * Built by build.sh --test (RM_SOURCE defaults to ../src/runtime_memory.c; set it to test another copy):
+ *   clang -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. -Isrc [-DRM_SOURCE=...] tests/test_release_race.c src/compat_win.c -lbcrypt -lonecore */
+#ifndef RM_SOURCE
+#define RM_SOURCE "../src/runtime_memory.c"
+#endif
 #include RM_SOURCE
 
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *nid) { (void)table; (void)count; (void)nid; return 0; }
@@ -17,23 +20,41 @@ static int failures;
 static size_t unmaps, maps;
 static int still_mapped_when_told = 1;
 /* With race set, the GPU's unmap models the interleaving the lock does not prevent: another guest
- * thread allocates and maps new memory (first fit: the freed address if it is free) and writes to
- * it, then a pending readback of the old range retires before the texture cache cancels it. */
+ * thread maps new memory at the released address (a fixed map that must not replace anything)
+ * and writes to it, then a pending readback of the old range retires before the texture cache
+ * cancels it. While the GPU is told early the address is still taken, so the fixed map fails and
+ * the readback lands in the released pages. */
 static int race;
+static uintptr_t raced_at;
+static int raced_map = -1;
 static unsigned char *raced_new;
-static void on_map(uintptr_t address, uint64_t size) { (void)address; (void)size; ++maps; }
+static uintptr_t last_map_at; static uint64_t last_map_size;
+static void on_map(uintptr_t address, uint64_t size) { last_map_at = address; last_map_size = size; ++maps; }
+/* With steal set, another thread releases the second page of the range while the GPU hears of the
+ * release, so the release itself then fails. */
+static int steal; static int64_t steal_phys;
 static void on_unmap(uintptr_t address, uint64_t size) {
     ++unmaps;
     size_t i = vma_index(address);
     if (!(i < vma_count && vmas[i].start <= address)) still_mapped_when_told = 0;
+    if (steal) {
+        steal = 0;
+        CHECK(direct_release((uint64_t)steal_phys + PAGE, PAGE) == 0);
+        return;
+    }
     if (!race) return;
     race = 0;
+    raced_at = address;
     int64_t phys = -1;
     CHECK(direct_allocate(0, (int64_t)POOL_SIZE, size, PAGE, 0, &phys) == 0 && phys >= 0);
-    void *p = NULL;
-    CHECK(direct_map(&p, size, 3, 0, phys, 0) == 0 && p);
-    raced_new = p;
-    memset(raced_new, 0x22, size);
+    void *p = (void *)address;
+    raced_map = direct_map(&p, size, 3, MAP_FIXED_FLAG | MAP_NO_OVERWRITE, phys, 0);
+    if (raced_map == 0) {
+        raced_new = p;
+        memset(raced_new, 0x22, size);
+    } else {
+        CHECK(direct_release((uint64_t)phys, size) == 0);
+    }
     static unsigned char gpu[2 * PAGE];
     memset(gpu, 0xEE, sizeof(gpu));
     runtime_memory_write_backing(address, gpu, size < sizeof(gpu) ? size : sizeof(gpu));
@@ -53,24 +74,47 @@ int main(void) {
     CHECK(unmaps == before + 1);
     CHECK(still_mapped_when_told);
 
-    /* 2. The race: a readback retiring during the GPU's unmap must not reach new memory. */
+    /* 2. The race: a readback retiring during the GPU's unmap must not reach new memory mapped at
+     *    the released address. */
     phys = -1; p = NULL;
     CHECK(direct_allocate(0, (int64_t)POOL_SIZE, 2 * PAGE, PAGE, 0, &phys) == 0 && phys >= 0);
     CHECK(direct_map(&p, 2 * PAGE, 3, 0, phys, 0) == 0 && p);
     memset(p, 0x11, 2 * PAGE);
     race = 1;
     CHECK(direct_release((uint64_t)phys, 2 * PAGE) == 0);
-    CHECK(raced_new != NULL);
-    if (raced_new) {
-        CHECK(raced_new[0] == 0x22 && raced_new[2 * PAGE - 1] == 0x22); /* the other thread's data survives */
-        printf("new mapping %s the released one; first byte 0x%02x\n",
-               (void *)raced_new == p ? "reused the address of" : "is beside", raced_new[0]);
+    CHECK(raced_at == (uintptr_t)p);
+    unsigned first = 0;
+    if (raced_new) { /* the other thread got the address: its data must survive */
+        CHECK(raced_new == p);
+        CHECK(raced_new[0] == 0x22 && raced_new[2 * PAGE - 1] == 0x22);
+        first = raced_new[0];
+    } else { /* the address was still taken; new memory mapped there now must not hold the readback */
+        int64_t again = -1;
+        CHECK(direct_allocate(0, (int64_t)POOL_SIZE, 2 * PAGE, PAGE, 0, &again) == 0 && again >= 0);
+        void *q = p;
+        CHECK(direct_map(&q, 2 * PAGE, 3, MAP_FIXED_FLAG | MAP_NO_OVERWRITE, again, 0) == 0 && q == p);
+        CHECK(((unsigned char *)p)[0] != 0xEE && ((unsigned char *)p)[2 * PAGE - 1] != 0xEE);
+        first = ((unsigned char *)p)[0];
+        CHECK(direct_release((uint64_t)again, 2 * PAGE) == 0);
     }
+    printf("raced fixed map at the released address: %s; first byte now 0x%02x\n",
+           raced_map == 0 ? "succeeded" : "refused (still mapped)", first);
 
     /* 3. A release of unmapped or unallocated memory tells the GPU nothing. */
     before = unmaps;
     CHECK(direct_release((uint64_t)phys, 2 * PAGE) != 0);
     CHECK(unmaps == before);
+
+    /* 4. A release that fails after the GPU was told early (another thread released part of it in
+     *    between): the GPU gets back the part that is still mapped. */
+    phys = -1; p = NULL;
+    CHECK(direct_allocate(0, (int64_t)POOL_SIZE, 2 * PAGE, PAGE, 0, &phys) == 0 && phys >= 0);
+    CHECK(direct_map(&p, 2 * PAGE, 3, 0, phys, 0) == 0 && p);
+    size_t maps_before = maps;
+    steal = 1; steal_phys = phys;
+    CHECK(direct_release((uint64_t)phys, 2 * PAGE) != 0);
+    CHECK(maps == maps_before + 1 && last_map_at == (uintptr_t)p && last_map_size == PAGE);
+    CHECK(direct_release((uint64_t)phys, PAGE) == 0);
 
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     printf("PASS: release tells the GPU before the pages go; raced readback misses new memory\n");
