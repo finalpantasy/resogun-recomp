@@ -114,6 +114,7 @@ __asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
         " mov %rbp,%rsp\n pop %rbp\n ret\n");
 #endif
 static ABI void guest_exit(void) { puts("Runtime: process finalizer callback reached"); }
+__thread int runtime_fault_trace; /* runtime.h; only the Windows fault handler reads it */
 #ifdef _WIN32
 static void describe_address(char *out, size_t size, uintptr_t address) {
     HMODULE module=NULL;
@@ -198,7 +199,6 @@ static void isa_context_regs(CONTEXT *c, IsaRegs *regs, int to_context) {
     for (int i=0;i<16;++i) { if (to_context) *g[i]=regs->gpr[i]; else regs->gpr[i]=*g[i]; }
     if (to_context) c->EFlags=(DWORD)regs->rflags; else regs->rflags=c->EFlags;
 }
-__thread int runtime_fault_trace;
 /* GOLF_BREAK="off,off" (hex guest offsets, up to 8; diagnostics): an int3 at each function entry prints the thread,
  * rdi, rsi, rdx, the u32 at rsi+0x18 and the caller (first 40 hits per site), then steps the original instruction
  * once and re-arms. Threads that pass while a site is disarmed are not logged. */
