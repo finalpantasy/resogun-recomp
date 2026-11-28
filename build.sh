@@ -99,6 +99,7 @@ if [[ ${1:-} == --test ]]; then
     run_test memory tests/test_memory.c "${compat[@]}" "${memory[@]}"
     run_test memory-read-backing tests/test_memory_read_backing.c "${compat[@]}" "${memory[@]}"
     run_test release-race tests/test_release_race.c "${compat[@]}" "${memory[@]}"
+    run_test hook-order tests/test_hook_order.c "${compat[@]}" "${memory[@]}"
     # Every *-test target of gpu/CMakeLists.txt this platform has, run from the repository root.
     mapfile -t gpu_tests < <(ninja -C out/gpu -t targets all | sed -n 's/^\([a-z0-9-]*-test\): .*/\1/p' | sort -u)
     if ! ninja -j "$jobs" -C out/gpu "${gpu_tests[@]}" >> out/gpu-build.log 2>&1; then

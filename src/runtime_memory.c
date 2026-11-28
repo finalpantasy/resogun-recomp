@@ -459,8 +459,28 @@ static void queue_hook(int kind, uintptr_t address, uint64_t size) {
     }
     pending[pending_count++]=(PendingHook){kind,address,size};
 }
-/* Runs queued GPU notifications; callers invoke it after dropping the lock. */
-static void flush_hooks(void) {
+/* GPU notifications run one at a time, in the order they were queued. Two threads popping the
+ * queue each ran their entry outside the lock, so a later MAP could finish before an earlier
+ * UNMAP of the same range (the GPU's unmap drains the draw pipe and its caches first), and the
+ * UNMAP then removed the new range from the GPU's mapped set. hook_order is held while a thread
+ * runs the queue; the early unmaps (direct_unmap, direct_release, retire_fixed) take it too and
+ * run the entries queued before them first. It is never taken under the region lock: the GPU's
+ * unmap reads the region table. A hook that maps or unmaps memory itself (on the thread running
+ * the queue) leaves its notifications to the loop that is running. Nothing the GPU's unmap waits
+ * for (its draw pipe thread) maps memory, so a thread waiting for hook_order does not hold up
+ * the hook that runs. */
+static __thread int hooks_running;
+#ifdef _WIN32
+static SRWLOCK hook_order=SRWLOCK_INIT;
+static void hook_order_lock(void) { AcquireSRWLockExclusive(&hook_order); }
+static void hook_order_unlock(void) { ReleaseSRWLockExclusive(&hook_order); }
+#else
+static pthread_mutex_t hook_order=PTHREAD_MUTEX_INITIALIZER;
+static void hook_order_lock(void) { pthread_mutex_lock(&hook_order); }
+static void hook_order_unlock(void) { pthread_mutex_unlock(&hook_order); }
+#endif
+/* Runs the queue; the caller holds hook_order and not the region lock. */
+static void run_queued_hooks(void) {
     for (;;) {
         write_lock();
         if (!pending_count) { write_unlock(); return; }
@@ -470,6 +490,30 @@ static void flush_hooks(void) {
         write_unlock();
         if (hook) hook(h.address,h.size);
     }
+}
+/* Runs queued GPU notifications; callers invoke it after dropping the lock. Under the lock (a
+ * nested caller) or inside a hook, the notifications stay queued for the next flush. */
+static void flush_hooks(void) {
+    if (exclusive_depth || hooks_running) return;
+    hook_order_lock(); hooks_running=1;
+    run_queued_hooks();
+    hooks_running=0; hook_order_unlock();
+}
+/* Early unmaps run between these: the queue so far runs first, and no notification queued later
+ * runs until leave. Returns whether hook_order was taken (not under the lock or inside a hook). */
+static int hook_order_enter(void) {
+    if (exclusive_depth || hooks_running) return 0;
+    hook_order_lock(); hooks_running=1;
+    run_queued_hooks();
+    return 1;
+}
+static void hook_order_leave(int held) { if (held) { hooks_running=0; hook_order_unlock(); } }
+/* The GPU's unmap of a range that is still mapped, after the notifications queued before it. */
+static void early_unmap(uintptr_t address, uint64_t size) {
+    if (!hook_unmap) return;
+    int held=hook_order_enter();
+    hook_unmap(address,size);
+    hook_order_leave(held);
 }
 static int flex_test(uint64_t page) { return (int)((flex_bitmap[page/64]>>(page%64))&1); }
 static void flex_set(uint64_t first, uint64_t count, int used) {
@@ -573,7 +617,7 @@ static int retire_fixed(const void *address, uint64_t size, int flags) {
     read_lock();
     int mapped=!foreign_overlap(start,start+length) && overlaps(start,start+length,1);
     read_unlock();
-    if (mapped) hook_unmap(start,length);
+    if (mapped) early_unmap(start,length);
     return mapped;
 }
 /* The GPU hears again about the mappings in a range retire_fixed retired for a map that failed. */
@@ -768,12 +812,13 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
 }
 static ABI int32_t direct_unmap(void *address, uint64_t size) {
     /* The GPU forgets the range before it disappears (as shadPS4's early GPU unmap). */
-    if (hook_unmap && !((uintptr_t)address%PAGE) && size) hook_unmap((uintptr_t)address,align_up(size,PAGE));
+    if (hook_unmap && !((uintptr_t)address%PAGE) && size) early_unmap((uintptr_t)address,align_up(size,PAGE));
     write_lock();
     size_t before=pending_count;
     int32_t result=unmap_locked((uintptr_t)address,size);
     pending_count=before; /* already notified above */
     write_unlock();
+    flush_hooks(); /* what a hook queued during the early unmap */
     return result;
 }
 static ABI int32_t direct_release(uint64_t start, uint64_t size);
@@ -811,11 +856,15 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
         uint64_t generation=0;
         size_t count=0;
         if (hook_unmap && !exclusive_depth) {
+            /* hook_order first: running the queue takes the write lock, which would move the
+             * generation read below. */
+            const int held=hook_order_enter();
             read_lock();
             PendingHook *now=direct_range_allocated(start,size) ? released_mappings_locked(start,size,&count) : NULL;
             generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
             read_unlock();
             for (size_t i=0; i<count; ++i) hook_unmap(now[i].address,now[i].size);
+            hook_order_leave(held);
             if (count) {
                 PendingHook *all=realloc(early,(told_count+count)*sizeof(*all));
                 if (all) { memcpy(all+told_count,now,count*sizeof(*now)); early=all; told_count+=count; }
