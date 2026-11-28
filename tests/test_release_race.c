@@ -21,10 +21,13 @@ static int failures;
 
 static size_t unmaps, maps, invalidates;
 /* The notifications the GPU gets, in the order they run (case 8 reads them). */
-static struct { int kind; uintptr_t address; uint64_t size; } hook_log[16];
+static struct { int kind; uintptr_t address; uint64_t size; pthread_t thread; } hook_log[16];
 static int hook_logged;
 static void log_hook(int kind, uintptr_t address, uint64_t size) {
-    if (hook_logged < 16) { hook_log[hook_logged].kind = kind; hook_log[hook_logged].address = address; hook_log[hook_logged].size = size; }
+    if (hook_logged < 16) {
+        hook_log[hook_logged].kind = kind; hook_log[hook_logged].address = address; hook_log[hook_logged].size = size;
+        hook_log[hook_logged].thread = pthread_self();
+    }
     ++hook_logged;
 }
 static int still_mapped_when_told = 1;
@@ -59,8 +62,10 @@ static void watch_note(uintptr_t address, uint64_t size, int mapped) {
 /* With helper set (case 8), the GPU's first unmap lets a second thread go and waits (bounded)
  * until that thread's notification is queued: helper 1 mprotects the range (an INVALIDATE),
  * helper 2 maps the same physical memory at another address (a MAP). The second thread's flush
- * then waits for hook_order, which this thread holds until its own late UNMAPs have run. */
-static int helper, helper_go, helper_done, helper_waited, helper_result;
+ * then waits for hook_order, which this thread holds until its own late UNMAPs have run. A late
+ * UNMAP naps before it is logged, so a second thread let go early would return before it runs;
+ * helper_logged is the count of notifications run when the second thread's call returned. */
+static int helper, helper_go, helper_done, helper_waited, helper_result, helper_logged;
 static void *helper_at, *helper_out; static int64_t helper_phys;
 static void nap(long ms) { struct timespec t = {0, ms * 1000000L}; nanosleep(&t, NULL); }
 static void *helper_run(void *arg) {
@@ -68,6 +73,7 @@ static void *helper_run(void *arg) {
     for (int i = 0; i < 4000 && !__atomic_load_n(&helper_go, __ATOMIC_ACQUIRE); ++i) nap(1);
     if (helper == 1) helper_result = kernel_mprotect(helper_at, 2 * PAGE, 1);
     else helper_result = direct_map(&helper_out, 2 * PAGE, 3, 0, helper_phys, 0);
+    helper_logged = hook_logged;
     __atomic_store_n(&helper_done, 1, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -82,6 +88,7 @@ static void helper_wait_queued(void) {
     helper_waited = queued && !__atomic_load_n(&helper_done, __ATOMIC_ACQUIRE);
 }
 static void on_unmap(uintptr_t address, uint64_t size) {
+    if (helper && __atomic_load_n(&helper_go, __ATOMIC_ACQUIRE)) nap(10); /* a late UNMAP in case 8 */
     ++unmaps;
     log_hook(HOOK_UNMAP, address, size);
     watch_note(address, size, 0);
@@ -118,14 +125,15 @@ static void on_unmap(uintptr_t address, uint64_t size) {
 static void on_invalidate(uintptr_t address, uint64_t size) { ++invalidates; log_hook(HOOK_INVALIDATE, address, size); }
 
 /* 8. A second thread queues a notification while the GPU hears of a release (release set) or an
- *    unmap: its flush waits for hook_order, its notification runs right after the early UNMAP,
- *    and the late UNMAP of the told range goes unless a MAP of that range came in between. */
+ *    unmap: its flush waits for hook_order, which the releasing thread holds until its late
+ *    notifications have run, so that thread runs the second one's too, right after the early
+ *    UNMAP; the late UNMAP of the told range goes unless a MAP of that range came in between. */
 static void helper_case(int what, int release) {
     int64_t phys = -1; void *p = NULL;
     CHECK(direct_allocate(0, (int64_t)POOL_SIZE, 2 * PAGE, PAGE, 0, &phys) == 0 && phys >= 0);
     CHECK(direct_map(&p, 2 * PAGE, 3, 0, phys, 0) == 0 && p);
     helper = what; helper_at = p; helper_phys = phys; helper_out = NULL;
-    helper_go = helper_done = helper_waited = 0; helper_result = -1;
+    helper_go = helper_done = helper_waited = 0; helper_result = helper_logged = -1;
     pthread_t thread;
     CHECK(pthread_create(&thread, NULL, helper_run, NULL) == 0);
     hook_logged = 0;
@@ -134,6 +142,8 @@ static void helper_case(int what, int release) {
     pthread_join(thread, NULL);
     helper = 0;
     CHECK(helper_result == 0 && helper_waited);
+    CHECK(helper_logged == hook_logged); /* it returned after every notification of the release */
+    for (int i = 0; i < hook_logged && i < 16; ++i) CHECK(pthread_equal(hook_log[i].thread, pthread_self()));
     CHECK(invalidates == invalidates_before + (what == 1));
     const uintptr_t at = (uintptr_t)p, alias = (uintptr_t)helper_out;
     CHECK(hook_logged >= 2 && hook_log[0].kind == HOOK_UNMAP && hook_log[0].address == at && hook_log[0].size == 2 * PAGE);
@@ -245,12 +255,21 @@ int main(void) {
 
     helper_case(1, 1); helper_case(2, 1); helper_case(1, 0); helper_case(2, 0);
 
-    /* 9. An unmap of a range that wraps around the address space is refused before the GPU hears of it. */
-    before = unmaps;
-    CHECK(direct_unmap((void *)(uintptr_t)(UINT64_MAX - PAGE + 1), 2 * PAGE) != 0);
-    CHECK(unmaps == before);
+    /* 9. An unmap the kernel refuses (a range that wraps around the address space, a start off a
+     *    page boundary, no size) tells the GPU nothing, even over mapped memory. */
+    {
+        int64_t phys = -1; void *p = NULL;
+        CHECK(direct_allocate(0, (int64_t)POOL_SIZE, 2 * PAGE, PAGE, 0, &phys) == 0 && phys >= 0);
+        CHECK(direct_map(&p, 2 * PAGE, 3, 0, phys, 0) == 0 && p);
+        before = unmaps;
+        CHECK(direct_unmap((void *)(uintptr_t)(UINT64_MAX - PAGE + 1), 2 * PAGE) != 0);
+        CHECK(direct_unmap((char *)p + 1, PAGE) != 0);
+        CHECK(direct_unmap(p, 0) != 0);
+        CHECK(unmaps == before);
+        CHECK(direct_release((uint64_t)phys, 2 * PAGE) == 0);
+    }
 
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
-    printf("PASS: release tells the GPU before the pages go; raced readback misses new memory; a MAP queued meanwhile keeps the late UNMAP; another thread's notifications wait their turn\n");
+    printf("PASS: release tells the GPU before the pages go; raced readback misses new memory; a MAP queued meanwhile keeps the late UNMAP; another thread's notifications wait their turn and run on the releasing thread; refused unmaps tell the GPU nothing\n");
     return 0;
 }

@@ -542,9 +542,10 @@ static void hook_order_leave(int held) {
  * those inside a range told early that no MAP in pending[0, before) touches. Those entries run
  * first (other threads queued them while this one held hook_order, or they wait behind the hook
  * this thread runs in), so a late UNMAP has to stay behind a MAP of its range queued meanwhile,
- * or the GPU would keep mapping memory that is gone. An INVALIDATE or UNMAP there leaves the
- * GPU without the range (InvalidateMemory skips memory the GPU has not mapped), so the late
- * UNMAP would only repeat the early one. */
+ * or the GPU would keep mapping memory that is gone. An INVALIDATE or UNMAP maps nothing for
+ * the GPU, so after one the late UNMAP would only repeat the early one. (InvalidateMemory
+ * returns at once unless the GPU maps its whole range: an INVALIDATE that also covers memory
+ * still mapped skips that memory too.) */
 static void drop_told_unmaps_locked(const PendingHook *told, size_t told_count, size_t before) {
     size_t kept=before;
     for (size_t i=before; i<pending_count; ++i) {
