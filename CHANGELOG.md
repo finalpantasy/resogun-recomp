@@ -5,6 +5,11 @@ Each release's section becomes the text of its GitHub release (`tools/release_no
 without one does not publish. Keep each entry on one line: GitHub shows a line break in release
 text as a break. Sections from v0.15 down are from the Resogun runner this port is built on.
 
+## v0.1.11
+
+- Possible fix for rare memory corruption after the game frees memory: the runtime told the GPU that memory was gone only after freeing it, so a copy the GPU still had pending for the old memory could land in new memory the game had just been given at the same address. The GPU now hears first, and these notices reach it in the order they happened. Found by reading the code and in tests, not seen in play
+- Possible fix for a rare freeze: when the game asked for memory and the answer went to an address the GPU was watching, the runtime wrote it while holding a lock the GPU's own threads were waiting for, so each could wait on the other for good. The runtime now writes the answer after it lets go of the lock. Found by reading the code and in tests, not seen in play
+
 ## v0.1.10
 
 - Possible fix for video memory use that could keep rising in long sessions: the cleanup that frees textures not used for a while counted the textures it skips (some that the GPU drew into) against its limit for each pass, so once enough of them were the oldest, a pass could free nothing. Now only the textures it frees count. Some textures the GPU drew into are still never freed. Found by reading the code, not seen in play
