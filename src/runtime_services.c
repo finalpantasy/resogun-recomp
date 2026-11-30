@@ -245,7 +245,7 @@ static ABI int32_t http_object(void) { return new_id(); }
 /* ---- NP (PSN): signed out ---- */
 static ABI int32_t np_state(int32_t user,int32_t *state) {
     if (!state) return NP_INVALID_ARGUMENT;
-    (void)user; *state=1; /* SIGNED_OUT */
+    TRACE_CALLER("sceNpGetState"); (void)user; *state=1; /* SIGNED_OUT */
     return 0;
 }
 static ABI int32_t np_signed_out(void) { TRACE_CALLER("signed-out answer"); return NP_SIGNED_OUT; }

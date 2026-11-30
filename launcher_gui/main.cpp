@@ -1100,9 +1100,20 @@ void refresh_online() {
 // Command line options for the game, or false (with a message shown) when the Online page is not filled in.
 bool online_arguments(std::wstring& command) {
     const std::string mode = online_mode(), join = trimmed(prefs.get("online_join")), name = online_name();
-    if (mode != "host" && join.empty() && cup_mode().empty()) {
-        // Signed in with no server, the game reports "Server connection failed" on the island; signed
-        // out it plays offline without asking.
+    if (mode != "host" && join.empty()) {
+        // Online Off: signed in to this PC's own server on loopback, so the game reads its (empty)
+        // S Ticket purchase data instead of saying at every start that the PlayStation Store could
+        // not be reached (issue 7), and the online modes work alone. Signed in with no server, the
+        // game reports "Server connection failed" on the island, so if the server cannot start the
+        // game starts signed out, as before.
+        // The collab cups need the server, so with them on a failure stops Play with its reason.
+        const bool cups = !cup_mode().empty();
+        std::wstring error = L"On the Online page, enter a name of 3 to 16 letters, digits, - or _.";
+        if (valid_online_name(name) && start_server(error, true)) {
+            command += L" --online-id " + wide(name) + L" --join 127.0.0.1:" + wide(online_port());
+            return true;
+        }
+        if (cups) { MessageBoxW(window, error.c_str(), kTitle, MB_ICONWARNING); return false; }
         command += L" --np-mode offline";
         return true;
     }
@@ -1110,11 +1121,10 @@ bool online_arguments(std::wstring& command) {
         MessageBoxW(window, L"On the Online page, enter a name of 3 to 16 letters, digits, - or _.", kTitle, MB_ICONWARNING);
         return false;
     }
-    if (mode == "host" || join.empty()) {
-        // Hosting, or an offline Play with the collab cups on: this PC's server (loopback only when
-        // offline). A joined game's cups come from the host's server instead.
+    if (mode == "host") {
+        // Hosting: this PC's server for everyone. A joined game's cups come from the host's server.
         std::wstring error;
-        if (!start_server(error, mode != "host")) { MessageBoxW(window, error.c_str(), kTitle, MB_ICONWARNING); return false; }
+        if (!start_server(error)) { MessageBoxW(window, error.c_str(), kTitle, MB_ICONWARNING); return false; }
         command += L" --online-id " + wide(name) + L" --join 127.0.0.1:" + wide(online_port());
         return true;
     }
