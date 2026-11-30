@@ -5,6 +5,10 @@ Each release's section becomes the text of its GitHub release (`tools/release_no
 without one does not publish. Keep each entry on one line: GitHub shows a line break in release
 text as a break. Sections from v0.15 down are from the Resogun runner this port is built on.
 
+## v0.1.12
+
+- With Online set to Off, the game no longer says at every start that it could not connect to the PlayStation Store to get S Ticket purchase data (issue 7). Online Off now signs the game in to a private server on this PC that only this PC can reach, as the collab cups already did, so the online modes also open for solo play. If that server cannot start, the game starts signed out as before
+
 ## v0.1.11
 
 - Possible fix for rare memory corruption after the game frees memory: the runtime told the GPU that memory was gone only after freeing it, so a copy the GPU still had pending for the old memory could land in new memory the game had just been given at the same address. The GPU now hears first, and these notices reach it in the order they happened. Found by reading the code and in tests, not seen in play
