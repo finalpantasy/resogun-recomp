@@ -646,6 +646,9 @@ static int parse(Options *o, int argc, char **argv) {
         }
         if (!strcmp(flag, "--join")) {
             if (++i >= argc || !argv[i][0]) return option_error(flag, "missing argument");
+            GolfInvite relay;
+            if (golf_invite_decode(argv[i], &relay) && golf_invite_is_relay(&relay))
+                return option_error(flag, "a relay code: join it from the launcher window (it runs the relay tunnel)");
             if (!join_server(argv[i])) return option_error(flag, "expected an invite code or HOST[:PORT]");
             o->joined = 1;
             continue;

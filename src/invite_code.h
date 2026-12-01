@@ -84,6 +84,14 @@ static inline void golf_invite_encode(const GolfInvite *in, char out[20]) {
     out[n] = 0;
 }
 
+/* 1 for a relay code: its address is in 240.0.0.0/4 (reserved, never a real host; not the broadcast
+ * address). The address and port bits are random and name a relay room with the key (the title
+ * server's relay_tunnel.py); the launcher joins it through the relay instead of connecting. */
+static inline int golf_invite_is_relay(const GolfInvite *code) {
+    return (code->ip[0] & 0xF0) == 0xF0 &&
+           !(code->ip[0] == 255 && code->ip[1] == 255 && code->ip[2] == 255 && code->ip[3] == 255);
+}
+
 /* The room key as --server-key and the X-Golf-Key header carry it: 7 lowercase hex digits. */
 static inline void golf_invite_key_text(uint32_t key, char out[8]) { snprintf(out, 8, "%07x", (unsigned)key); }
 

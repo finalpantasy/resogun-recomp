@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "update_logic.h"
+#include "online_logic.h"
 #include "../src/invite_code.h"
 
 #pragma clang diagnostic push
@@ -75,7 +76,7 @@ enum Id : int {
     ID_PROFILE_DELETE, ID_PROFILE_BACKUP, ID_PROFILE_OPEN, ID_PROFILE_STATUS,
     ID_TROPHY_LIST, ID_TROPHY_STATUS,
     ID_ONLINE_NAME, ID_ONLINE_PORT, ID_ONLINE_HOST, ID_SERVER, ID_UPNP, ID_INVITE, ID_INVITE_CODE, ID_FIND, ID_FOUND,
-    ID_ONLINE_STATUS,
+    ID_ONLINE_STATUS, ID_PUBLIC, ID_FIND_PUBLIC, ID_RELAY,
     ID_NOTES, ID_UPDATE_NOW, ID_UPDATE_LATER, ID_UPDATE_SKIP, ID_UPDATE_BAR, ID_UPDATE_TEXT,
     ID_COLLAB, ID_LANGUAGE,
 };
@@ -723,6 +724,11 @@ void build_textures() {
 // to data\server\online.txt. A friend pastes the code into Join and presses Play. Every packet
 // between the players goes through the host's server, so only the host may need an open port.
 // Find games on my network asks the home network for hosts (UDP broadcast on port 48765).
+// List my game publicly (off by default) has host.py post the invite code to the public lobby list
+// (tools\server\lobby_board.py, free Nostr relays); Find public games reads that list. A host whose
+// router cannot open the port can use a relay (relay_url in launcher.ini, the Relay box): host.py
+// --relay hands out a relay code, and a friend's launcher runs tools\server\relay_tunnel.py, which
+// carries the game's connections from this PC's loopback to the host through the relay.
 
 const char* const kDefaultPort = "48765";
 constexpr unsigned short kLanDiscoveryPort = 48765;
@@ -735,9 +741,13 @@ std::string server_cups;
 std::atomic<bool> server_ready{false};
 std::mutex lan_lock;
 std::vector<std::pair<std::wstring, std::wstring>> lan_games; // (code, host name), under lan_lock
-std::atomic<bool> lan_searching{false};
-bool lan_searched = false;
+std::vector<std::pair<std::wstring, std::wstring>> public_games; // (code, label), under lan_lock
+std::atomic<bool> lan_searching{false}, public_searching{false};
+bool lan_searched = false, public_searched = false;
 int lan_generation = 0, lan_listed = -1; // the list box is rebuilt only after a new search
+// The joiner's relay tunnel (tools\server\relay_tunnel.py join) while a relay game is played.
+HANDLE tunnel_process = nullptr;
+constexpr const char* kTunnelPort = "48764";
 
 // "host" (Host a game was pressed and not stopped), "join" or "off".
 std::string online_mode() {
@@ -834,6 +844,7 @@ std::vector<LocalAddress> local_addresses() {
 // portmap= and note= lines.
 struct HostStatus {
     std::wstring internet, internet_code, note, portmap;
+    std::wstring invite, public_note, relay_code, relay_state, relay_note; // hosting.py: invite=, public=, relay=
     std::vector<std::pair<std::wstring, std::wstring>> local; // (address, code)
 };
 HostStatus host_status() {
@@ -848,6 +859,13 @@ HostStatus host_status() {
         const size_t space = value.find(' ');
         if (key == "note") s.note = wide(value);
         else if (key == "portmap") s.portmap = wide(value);
+        else if (key == "invite") s.invite = wide(value);
+        else if (key == "public") s.public_note = wide(value);
+        else if (key == "relay_note") s.relay_note = wide(value);
+        else if (key == "relay" && space != std::string::npos) {
+            s.relay_code = wide(value.substr(0, space));
+            s.relay_state = wide(value.substr(space + 1));
+        }
         else if (space != std::string::npos && (key == "lan" || key == "vpn" || key == "internet")) {
             const std::wstring address = wide(value.substr(0, space)), code = wide(value.substr(space + 1));
             if (key == "internet") { s.internet = address; s.internet_code = code; }
@@ -856,9 +874,11 @@ HostStatus host_status() {
     }
     return s;
 }
-// The code to hand out: the internet one when the router told us the public address, else the
-// home network one.
+// The code to hand out: the one host.py names (invite=: the internet code when the port is open, else
+// the relay code), else the internet one when the router told us the public address, else the home
+// network one.
 std::wstring main_invite_code(const HostStatus& s) {
+    if (!s.invite.empty()) return s.invite;
     if (!s.internet_code.empty()) return s.internet_code;
     return s.local.empty() ? L"" : s.local.front().second;
 }
@@ -876,6 +896,24 @@ void stop_server() {
     KillTimer(window, kOnlineTimer);
     std::error_code ec;
     fs::remove(data / L"server" / L"online.txt", ec);
+}
+
+// relay_url in launcher.ini (the Relay box): the relay a host offers and a relay code's joiner uses.
+std::string relay_url() {
+    const std::string url = trimmed(prefs.get("relay_url"));
+    return GolfOnline::ValidRelayUrl(url) ? url : "";
+}
+bool public_listing() { return prefs.get("public", "0") == "1"; }
+
+// One job for the helper processes (server, tunnel, list): closing the launcher ends them.
+HANDLE helper_job() {
+    if (!server_job) {
+        server_job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (server_job) SetInformationJobObject(server_job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+    }
+    return server_job;
 }
 
 // settings.ini collab_items when it is a cup mode (classic or hardcore), else "".
@@ -919,6 +957,10 @@ bool start_server(std::wstring& error, bool loopback = false) {
     if (loopback) command += L" --bind 127.0.0.1";
     else command += L" --online --bind " + wide(bind) + L" --name " + wide(online_name());
     if (!loopback && prefs.get("upnp", "1") == "0") command += L" --no-port-mapping";
+    if (!loopback && public_listing())
+        command += L" --public " + quote(wide(GolfOnline::LobbyName(online_name()))) + L" --port-version " +
+                   quote(wide(GOLF_LAUNCHER_VERSION));
+    if (!loopback && !relay_url().empty()) command += L" --relay " + quote(wide(relay_url()));
     if (!cup_mode().empty()) command += L" --collab-cups " + wide(cup_mode());
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     const fs::path log = logs / L"server.log";
@@ -934,13 +976,7 @@ bool start_server(std::wstring& error, bool loopback = false) {
                              CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, nullptr, root.c_str(), &si, &pi);
     CloseHandle(out);
     if (!ok) { error = L"Cannot start the server (" + python.wstring() + L")."; return false; }
-    if (!server_job) {
-        server_job = CreateJobObjectW(nullptr, nullptr);
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (server_job) SetInformationJobObject(server_job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
-    }
-    if (server_job) AssignProcessToJobObject(server_job, pi.hProcess);
+    if (helper_job()) AssignProcessToJobObject(server_job, pi.hProcess);
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     server_process = pi.hProcess;
@@ -1038,22 +1074,144 @@ void find_lan_games() {
     }).detach();
 }
 
+// Find public games: tools\server\lobby_board.py list --launcher (about 4 seconds; no window).
+void find_public_games() {
+    if (public_searching.exchange(true)) return;
+    const fs::path python = root / L"tools" / L"python" / L"python.exe", board = root / L"tools" / L"server" / L"lobby_board.py";
+    std::thread([python, board] {
+        std::vector<std::pair<std::wstring, std::wstring>> found;
+        std::wstring command = quote(python.wstring()) + L" -I " + quote(board.wstring()) + L" list --launcher";
+        SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+        HANDLE read = nullptr, write = nullptr;
+        if (CreatePipe(&read, &write, &sa, 0)) {
+            SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+            STARTUPINFOW si{sizeof si};
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdOutput = write;
+            si.hStdError = si.hStdInput = nullptr;
+            PROCESS_INFORMATION pi{};
+            const BOOL ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
+                                           CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, root.c_str(), &si, &pi);
+            CloseHandle(write);
+            if (ok) {
+                if (helper_job()) AssignProcessToJobObject(server_job, pi.hProcess);
+                // A stuck relay must not keep the button busy: the tool itself waits about 4 seconds.
+                HANDLE process = pi.hProcess;
+                std::thread([process] { if (WaitForSingleObject(process, 20000) == WAIT_TIMEOUT) TerminateProcess(process, 1); }).detach();
+                std::string text;
+                char chunk[4096];
+                DWORD got;
+                while (text.size() < (1u << 20) && ReadFile(read, chunk, sizeof chunk, &got, nullptr) && got) text.append(chunk, got);
+                WaitForSingleObject(pi.hProcess, 25000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                size_t start = 0;
+                while (start < text.size()) {
+                    size_t end = text.find('\n', start);
+                    if (end == std::string::npos) end = text.size();
+                    GolfOnline::PublicGame game;
+                    if (GolfOnline::ParsePublicLine(text.substr(start, end - start), game))
+                        found.push_back({wide(game.code), wide(GolfOnline::PublicLabel(game))});
+                    start = end + 1;
+                }
+            }
+            CloseHandle(read);
+        }
+        {
+            std::lock_guard<std::mutex> hold(lan_lock);
+            public_games = found;
+            ++lan_generation;
+        }
+        public_searching = false;
+        PostMessageW(window, WM_SERVER_STATE, 2, 0);
+    }).detach();
+}
+
+void stop_tunnel() {
+    if (!tunnel_process) return;
+    std::ofstream(data / L"server" / L"tunnel-stop").put('1');
+    if (WaitForSingleObject(tunnel_process, 2000) == WAIT_TIMEOUT) TerminateProcess(tunnel_process, 0);
+    WaitForSingleObject(tunnel_process, 3000);
+    CloseHandle(tunnel_process);
+    tunnel_process = nullptr;
+}
+
+// A relay code's joiner: tools\server\relay_tunnel.py join listens on 127.0.0.1:48764 and carries
+// the game's connections to the host through the relay. False, with the reason, when the relay or
+// the host cannot be reached.
+bool start_tunnel(const std::string& code, std::wstring& error) {
+    stop_tunnel();
+    const fs::path tools = root / L"tools", python = tools / L"python" / L"python.exe",
+                   tunnel = tools / L"server" / L"relay_tunnel.py", log = logs / L"relay.log";
+    std::error_code ec;
+    if (!fs::exists(python, ec) || !fs::exists(tunnel, ec)) { error = L"The relay files in tools\\ are missing. Reinstall the game."; return false; }
+    fs::create_directories(logs, ec);
+    fs::create_directories(data / L"server", ec);
+    std::wstring command = quote(python.wstring()) + L" -I " + quote(tunnel.wstring()) + L" join --relay " +
+                           quote(wide(relay_url())) + L" --code " + quote(wide(code)) + L" --listen 127.0.0.1:" +
+                           wide(kTunnelPort) + L" --stop-file " + quote((data / L"server" / L"tunnel-stop").wstring());
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE out = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out == INVALID_HANDLE_VALUE) { error = L"Cannot write " + log.wstring(); return false; }
+    STARTUPINFOW si{sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = out;
+    si.hStdInput = nullptr;
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, nullptr, root.c_str(), &si, &pi);
+    CloseHandle(out);
+    if (!ok) { error = L"Cannot start the relay tunnel (" + python.wstring() + L")."; return false; }
+    if (helper_job()) AssignProcessToJobObject(server_job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    tunnel_process = pi.hProcess;
+    // "ready" once it listens; "warning:" or "error:" first when the relay or the host did not answer.
+    for (int i = 0; i < 150; ++i) {
+        const bool ended = WaitForSingleObject(tunnel_process, 100) != WAIT_TIMEOUT;
+        std::ifstream f(log, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const size_t problem = std::min(text.find("warning: "), text.find("error: "));
+        if (problem != std::string::npos) {
+            std::string why = text.substr(text.find(' ', problem) + 1);
+            why = why.substr(0, why.find_first_of("\r\n"));
+            error = L"The relay could not reach your friend's game: " + wide(why) +
+                    L". Check that your friend is hosting and that you both use the same relay address.";
+            stop_tunnel();
+            return false;
+        }
+        if (text.find("ready ") != std::string::npos) return true;
+        if (ended) break;
+    }
+    error = L"The relay tunnel did not start (see logs\\relay.log).";
+    stop_tunnel();
+    return false;
+}
+
 void refresh_online() {
     const bool host = online_mode() == "host", running = server_running();
     const std::string join = trimmed(prefs.get("online_join"));
     SetWindowTextW(controls[ID_SERVER], host ? L"Stop hosting" : L"Host a game");
     EnableWindow(controls[ID_ONLINE_HOST], !host);
     EnableWindow(controls[ID_FIND], !host && !lan_searching);
+    EnableWindow(controls[ID_FIND_PUBLIC], !host && !public_searching);
     EnableWindow(controls[ID_FOUND], !host);
     SetWindowTextW(controls[ID_FIND], lan_searching ? L"Looking..." : L"Find games on my network");
+    SetWindowTextW(controls[ID_FIND_PUBLIC], public_searching ? L"Looking..." : L"Find public games");
     if (lan_listed != lan_generation) {
+        // Home network games first, then public ones (ID_FOUND maps the rows the same way).
         std::lock_guard<std::mutex> hold(lan_lock);
         lan_listed = lan_generation;
         SendMessageW(controls[ID_FOUND], LB_RESETCONTENT, 0, 0);
         for (const auto& g : lan_games)
             SendMessageW(controls[ID_FOUND], LB_ADDSTRING, 0, (LPARAM)(g.second + L"   " + g.first).c_str());
+        for (const auto& g : public_games)
+            SendMessageW(controls[ID_FOUND], LB_ADDSTRING, 0, (LPARAM)(g.second + L"   " + g.first).c_str());
         if (lan_games.empty() && lan_searched)
             SendMessageW(controls[ID_FOUND], LB_ADDSTRING, 0, (LPARAM)L"No game found on this network.");
+        if (public_games.empty() && public_searched)
+            SendMessageW(controls[ID_FOUND], LB_ADDSTRING, 0, (LPARAM)L"No public game found.");
     }
     std::wstring code_line, s;
     const std::wstring port = wide(online_port());
@@ -1066,7 +1224,11 @@ void refresh_online() {
         else if (!server_ready) s += L"Starting the server (the first time takes a minute)...";
         else {
             s += L"Send the invite code to your friends. ";
-            if (!st.note.empty()) s += st.note;
+            if (!st.relay_code.empty() && st.invite == st.relay_code) s += L"Your router did not open the port, so they join through the relay.";
+            else if (!st.note.empty()) s += st.note;
+            if (!st.relay_code.empty() && st.relay_state != L"on")
+                s += L"\r\nRelay: " + (st.relay_note.empty() ? std::wstring(L"connecting...") : st.relay_note);
+            if (public_listing()) s += L"\r\nPublic list: " + (st.public_note.empty() ? std::wstring(L"starting...") : st.public_note);
         }
         if (running && server_ready && !st.local.empty()) {
             // Codes for the home network and VPNs (the adapters the launcher sees, by name).
@@ -1085,8 +1247,12 @@ void refresh_online() {
     } else if (!join.empty()) {
         code_line = L"";
         EnableWindow(controls[ID_INVITE], FALSE);
-        s += valid_join(join) ? L"Play joins your friend's game. In the game, pick Online, then Open Course."
-                              : L"That is not an invite code or address. Codes look like R2M0-255Y-FPT7-WP1X.";
+        if (GolfOnline::IsRelayCode(join))
+            s += relay_url().empty() ? L"This code goes through a relay. Enter the relay address your friend uses in the Relay box."
+                                     : L"Play joins your friend's game through the relay. In the game, pick Online, then Open Course.";
+        else
+            s += valid_join(join) ? L"Play joins your friend's game. In the game, pick Online, then Open Course."
+                                  : L"That is not an invite code or address. Codes look like R2M0-255Y-FPT7-WP1X.";
         if (valid_join(join) && !cup_mode().empty()) s += L" The collab cups are the host's.";
     } else {
         EnableWindow(controls[ID_INVITE], FALSE);
@@ -1133,6 +1299,17 @@ bool online_arguments(std::wstring& command) {
                     kTitle, MB_ICONWARNING);
         return false;
     }
+    if (GolfOnline::IsRelayCode(join)) {
+        if (relay_url().empty()) {
+            MessageBoxW(window, L"This invite code goes through a relay. On the Online page, enter the relay address your friend uses in the Relay box.",
+                        kTitle, MB_ICONWARNING);
+            return false;
+        }
+        std::wstring error;
+        if (!start_tunnel(join, error)) { MessageBoxW(window, error.c_str(), kTitle, MB_ICONWARNING); return false; }
+        command += L" --online-id " + wide(name) + L" --join 127.0.0.1:" + wide(kTunnelPort);
+        return true;
+    }
     command += L" --online-id " + wide(name) + L" --join " + quote(wide(join));
     return true;
 }
@@ -1171,14 +1348,28 @@ void online_command(int id, int code) {
     case ID_UPNP: set_pref("upnp", checked(ID_UPNP) ? "1" : "0"); break;
     case ID_SERVER: host_toggle(); break;
     case ID_FIND: lan_searched = true; find_lan_games(); break;
+    case ID_FIND_PUBLIC: public_searched = true; find_public_games(); break;
+    case ID_PUBLIC: case ID_RELAY: {
+        if (id == ID_PUBLIC) set_pref("public", checked(ID_PUBLIC) ? "1" : "0");
+        else if (code == EN_KILLFOCUS) set_pref("relay_url", trimmed(utf8(text_of(ID_RELAY))));
+        else return;
+        if (online_mode() == "host" && server_running()) { // host.py takes both at start; the code stays
+            stop_server();
+            std::wstring error;
+            if (!start_server(error)) MessageBoxW(window, error.c_str(), kTitle, MB_ICONWARNING);
+        }
+        break;
+    }
     case ID_FOUND: {
         if (code != LBN_SELCHANGE && code != LBN_DBLCLK) return;
-        const LRESULT row = SendMessageW(controls[ID_FOUND], LB_GETCURSEL, 0, 0);
-        std::lock_guard<std::mutex> hold(lan_lock);
-        if (row >= 0 && (size_t)row < lan_games.size()) {
-            SetWindowTextW(controls[ID_ONLINE_HOST], lan_games[row].first.c_str()); // EN_CHANGE saves it
-            return;
+        LRESULT row = SendMessageW(controls[ID_FOUND], LB_GETCURSEL, 0, 0);
+        std::wstring picked;
+        {
+            std::lock_guard<std::mutex> hold(lan_lock);
+            if (row >= 0 && (size_t)row < lan_games.size()) picked = lan_games[row].first;
+            else if (row >= 0 && (size_t)(row -= (LRESULT)lan_games.size()) < public_games.size()) picked = public_games[row].first;
         }
+        if (!picked.empty()) SetWindowTextW(controls[ID_ONLINE_HOST], picked.c_str()); // EN_CHANGE saves it
         return;
     }
     case ID_INVITE: {
@@ -2161,8 +2352,15 @@ void create_controls() {
     SendMessageW(controls[ID_ONLINE_HOST], EM_SETLIMITTEXT, 253, 0);
     add(PageOnline, L"BUTTON", L"Find games on my network", BS_PUSHBUTTON | WS_TABSTOP, 420, 158, 190, 28, ID_FIND);
     add(PageOnline, L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_TABSTOP,
-        120, 192, 490, 52, ID_FOUND);
-    add(PageOnline, L"STATIC", L"", SS_LEFT, 30, 254, 580, 166, ID_ONLINE_STATUS);
+        120, 192, 330, 52, ID_FOUND);
+    add(PageOnline, L"BUTTON", L"Find public games", BS_PUSHBUTTON | WS_TABSTOP, 460, 192, 150, 28, ID_FIND_PUBLIC);
+    add(PageOnline, L"BUTTON", L"List my game publicly when I host. This shows your invite code, and so your internet "
+        L"address, to anyone.", BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP, 30, 250, 580, 34, ID_PUBLIC);
+    add(PageOnline, L"STATIC", L"Relay", SS_LEFT, 30, 294, 90, 22);
+    add(PageOnline, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 120, 290, 290, 24, ID_RELAY);
+    SendMessageW(controls[ID_RELAY], EM_SETLIMITTEXT, 200, 0);
+    add(PageOnline, L"STATIC", L"Only for a host whose port is closed.", SS_LEFT, 420, 294, 190, 22);
+    add(PageOnline, L"STATIC", L"", SS_LEFT, 30, 322, 580, 98, ID_ONLINE_STATUS);
     // Older launchers kept a friend's address in online_host with online=join.
     if (prefs.get("online_join").empty() && prefs.get("online") == "join" && !prefs.get("online_host").empty())
         set_pref("online_join", prefs.get("online_host"));
@@ -2171,6 +2369,8 @@ void create_controls() {
     SetWindowTextW(controls[ID_ONLINE_PORT], wide(online_port()).c_str());
     SetWindowTextW(controls[ID_ONLINE_HOST], wide(prefs.get("online_join")).c_str());
     check(ID_UPNP, prefs.get("upnp", "1") != "0");
+    check(ID_PUBLIC, public_listing());
+    SetWindowTextW(controls[ID_RELAY], wide(prefs.get("relay_url")).c_str());
 
     fill_combo(ID_SCALE, scales, "2");
     load_option_controls();
@@ -2209,7 +2409,7 @@ void on_command(int id, int code) {
     case ID_PROFILES: if (code == LBN_DBLCLK) save_action(ID_PROFILE_USE); return;
     case ID_BUILD: build_textures(); break;
     case ID_ONLINE_NAME: case ID_ONLINE_PORT: case ID_ONLINE_HOST: case ID_SERVER: case ID_UPNP:
-    case ID_INVITE: case ID_FIND: case ID_FOUND:
+    case ID_INVITE: case ID_FIND: case ID_FOUND: case ID_PUBLIC: case ID_FIND_PUBLIC: case ID_RELAY:
         online_command(id, code);
         return;
     case ID_OPEN_SETTINGS:
@@ -2480,6 +2680,7 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GAME_EXIT:
         game_running = false;
         if (server_loopback) stop_server(); // the collab cups' private server ends with the game
+        stop_tunnel(); // and a relay join's tunnel
         load_settings(); // what the game's Display Settings saved
         load_option_controls();
         refresh_saves();

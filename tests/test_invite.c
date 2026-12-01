@@ -37,5 +37,10 @@ int main(void) {
     GolfInvite edge = {{255, 255, 255, 255}, 65535, (1u << GOLF_INVITE_KEY_BITS) - 1}, back;
     golf_invite_encode(&edge, code);
     assert(golf_invite_decode(code, &back) && !memcmp(edge.ip, back.ip, 4) && back.port == edge.port && back.key == edge.key);
+    /* Relay codes: an address in 240.0.0.0/4. server/relay_tunnel.py made "Y3VJ-7ZQK-PM6H-7Q76". */
+    assert(golf_invite_decode("Y3VJ-7ZQK-PM6H-7Q76", &v) && golf_invite_is_relay(&v) && v.ip[0] >= 240);
+    assert(golf_invite_decode("R2M0-255Y-FPT7-WP1X", &v) && !golf_invite_is_relay(&v));
+    GolfInvite relay = {{240, 0, 0, 0}, 1, 1}, broadcast = {{255, 255, 255, 255}, 1, 1}, below = {{239, 255, 255, 255}, 1, 1};
+    assert(golf_invite_is_relay(&relay) && !golf_invite_is_relay(&broadcast) && !golf_invite_is_relay(&below));
     return 0;
 }
