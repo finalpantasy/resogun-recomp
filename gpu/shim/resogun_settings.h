@@ -122,6 +122,28 @@ inline std::pair<int, int> NearestHeight(const std::vector<std::pair<int, int>>&
     return best;
 }
 
+/// The settings the Low graphics preset takes over (key low_graphics). It is pure data so the
+/// preset can be checked in a unit test: LowGraphicsPreset() holds the cheap values, and
+/// settings.ini keeps the player's own while the preset is on (Values::low_user).
+struct GraphicsSnapshot {
+    int render_resolution = Render4k;  ///< Render4k: PS4 Pro mode, which render_height needs
+    int render_height = 0;
+    bool frame_rate_priority = true;
+    bool smaa = false;
+    bool hd_textures = true;
+    int anisotropy = 0;
+    bool texture_lod_auto = false;
+    bool frame_generation = false;
+    bool operator==(const GraphicsSnapshot&) const = default;
+};
+/// The preset: PS4 Pro mode with a 720-line scene (FSR upscales it to the window) and the 60 FPS mode
+/// kept, no SMAA, no texture pack, no raised filtering or texture LOD, no frame generation.
+/// Sharpening (FSR) and VSync stay the player's. Measured on the course tee: the game's own size
+/// costs about 8.0 ms of GPU per frame, 720 lines 6.0 ms and 540 lines 5.3 ms.
+inline constexpr GraphicsSnapshot LowGraphicsPreset() {
+    return {Render4k, 720, true, false, false, 0, false, false};
+}
+
 struct Values {
     /// ResogunGraphics::DisplayMode (key display_mode: windowed, borderless, fullscreen);
     /// borderless by default, so the picture is scaled to the desktop resolution.
@@ -228,6 +250,14 @@ struct Values {
     /// come from Streamline's interposer, so turning it on takes a restart; off is at once.
     bool startup_frame_generation = false;
     std::atomic<bool> frame_generation{false};
+    /// Low graphics (key low_graphics, RESOGUN_LOW_GRAPHICS / --low-graphics, off by default): the
+    /// settings of LowGraphicsPreset() are in force. low_graphics is what runs now; low_graphics_saved
+    /// is what settings.ini says (the command line only changes the run). While it is on, the keys
+    /// the preset takes over are saved from low_user, the player's own values, so turning it off
+    /// puts them back. Read at start; the Display Settings panel switches it (SetLowGraphics).
+    std::atomic<bool> low_graphics{false};
+    std::atomic<bool> low_graphics_saved{false};
+    GraphicsSnapshot low_user;
     /// Whether the window's display offers an HDR10 surface: -1 not known yet, set by the
     /// swapchain (vk_swapchain.cpp).
     std::atomic<int> hdr_display{-1};
@@ -237,12 +267,52 @@ struct Values {
 
 Values& Get();
 
+/// The preset's settings as `v` holds them now.
+inline GraphicsSnapshot CaptureGraphics(const Values& v) {
+    return {v.render_resolution, v.render_height, v.frame_rate_priority, v.smaa, v.hd_textures,
+            v.anisotropy, v.texture_lod_auto, v.frame_generation};
+}
+/// Puts a snapshot's settings into `v`. With `startup`, also the ones read once before the game
+/// starts (the start-up copies); live, those only take effect at the next start.
+inline void ApplyGraphics(Values& v, const GraphicsSnapshot& g, bool startup) {
+    v.render_resolution = g.render_resolution;
+    v.render_height = g.render_height;
+    v.frame_rate_priority = g.frame_rate_priority;
+    v.smaa = g.smaa;
+    v.hd_textures = g.hd_textures;
+    v.anisotropy = g.anisotropy;
+    v.texture_lod_auto = g.texture_lod_auto;
+    v.frame_generation = g.frame_generation;
+    if (startup) {
+        v.startup_render_resolution = g.render_resolution;
+        v.startup_render_height = g.render_height;
+        v.startup_frame_rate_priority = g.frame_rate_priority;
+        v.startup_hd_textures = g.hd_textures;
+        v.startup_frame_generation = g.frame_generation;
+    }
+}
+/// Turns the preset on or off in `v`: on keeps the player's values in low_user and applies the
+/// preset; off puts low_user back. Returns whether anything changed.
+inline bool SwitchLowGraphics(Values& v, bool on, bool startup) {
+    if (v.low_graphics.load() == on) return false;
+    if (on) {
+        v.low_user = CaptureGraphics(v);
+        ApplyGraphics(v, LowGraphicsPreset(), startup);
+    } else {
+        ApplyGraphics(v, v.low_user, startup);
+    }
+    v.low_graphics = on;
+    return true;
+}
+/// Turns the preset on or off from the Display Settings panel and saves the choice for the next start.
+void SetLowGraphics(bool on);
+
 /// Reads the file, then the environment overrides. Called once at start. When the save folder has
 /// no settings.ini yet (Path()), the default file is copied there so it always holds one.
 void Load();
 
 /// Writes the display keys (display_mode, monitor, aspect_ratio, window, vsync, tearing, frame_rate,
-/// render_resolution, sharpening, smaa, hdr) and the cheat_* keys into Path() in place: their lines are replaced, missing ones
+/// render_resolution, sharpening, smaa, hdr, low_graphics) and the cheat_* keys into Path() in place: their lines are replaced, missing ones
 /// appended, the rest kept (from the default file until Path() exists).
 void SaveDisplay();
 

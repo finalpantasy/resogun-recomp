@@ -5,6 +5,10 @@ Each release's section becomes the text of its GitHub release (`tools/release_no
 without one does not publish. Keep each entry on one line: GitHub shows a line break in release
 text as a break. Sections from v0.15 down are from the Resogun runner this port is built on.
 
+## Unreleased
+
+- Low graphics, a preset for weak PCs: one switch on the launcher's Display tab, in the game's Display Settings (F10) and as `--low-graphics 1` (`settings.ini`: `low_graphics=1`). It draws the game's scene at 720 lines in PS4 Pro mode, scaled to the window, keeps the 60 FPS mode, and turns off SMAA, the HD texture pack, extra anisotropic filtering, high-res texture detail and frame generation. On the RTX 4090 at the hole 1 tee that cut GPU time per frame from about 8.0 to 6.0 ms and process memory by about 0.7 GB. Your own values for those stay in `settings.ini` and come back when you turn it off. `--low-graphics 0` ignores the file's choice for one run. `render_height` now also takes 540 and 720, and the launcher and F10 render size lists have them
+
 ## v0.1.13
 
 - Public game list: tick "List my game publicly when I host" on the Online tab (off by default) and your game shows up for other players, and Find public games lists the games others have posted, marked [public] with their player counts. The list lives on free public Nostr relays, a listing lasts 3 minutes and the host renews it every minute. A listing shows your invite code, and with it your internet address. A game is listed only when other players can reach it. Tested on this PC against the real Nostr relays (two of the four were down or slow during the test and the list still worked through the others); not tested between two homes

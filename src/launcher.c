@@ -395,6 +395,7 @@ static const Setting settings[] = {
     {"--isa-rewrite-mode", "ISA_REWRITE", 0},
     {"--lag-guard", "LAG_GUARD", 0},
     {"--language", "LANGUAGE", 0},
+    {"--low-graphics", "LOW_GRAPHICS", 0},
     {"--low-handles", "LOW_HANDLES", 0},
     {"--log-missing", "LOG_MISSING", 0},
     {"--manual-interp", "MANUAL_INTERP", 0},

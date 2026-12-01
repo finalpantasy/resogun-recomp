@@ -103,10 +103,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
         v.language = id;
     } else if (key == "render_height") {
-        const bool listed = i == 0 || i == 1080 || i == 1440 || i == 1800 || i == 2160 || i == 2880;
+        const bool listed = i == 0 || i == 540 || i == 720 || i == 1080 || i == 1440 || i == 1800 || i == 2160 || i == 2880;
         v.startup_render_height = v.render_height = listed ? i : 0;
         if (!value.empty() && !listed) {
-            std::printf("Settings: render_height=%s is not 0, 1080, 1440, 1800, 2160 or 2880; using 0\n", value.c_str());
+            std::printf("Settings: render_height=%s is not 0, 540, 720, 1080, 1440, 1800, 2160 or 2880; using 0\n", value.c_str());
         }
     } else if (key == "hd_textures") {
         v.startup_hd_textures = v.hd_textures = Truthy(value);
@@ -131,6 +131,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.smaa = Truthy(value);
     } else if (key == "hdr") {
         v.startup_hdr = v.hdr = Truthy(value);
+    } else if (key == "low_graphics") {
+        v.low_graphics_saved = Truthy(value); // Load() switches the preset in once everything is read
     } else if (key == "frame_generation") {
         v.startup_frame_generation = v.frame_generation = Truthy(value);
     } else if (key == "frame_rate") {
@@ -162,6 +164,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
 std::vector<std::pair<std::string, std::string>> DisplayKeys() {
     const auto& v = Get();
     const int monitor = v.monitor;
+    // The keys Low graphics takes over are saved as the player set them.
+    const GraphicsSnapshot g = v.low_graphics ? v.low_user : CaptureGraphics(v);
     std::vector<std::pair<std::string, std::string>> keys{
         {"display_mode", std::string(ResogunGraphics::DisplayModeKeys[std::clamp(v.display_mode.load(), 0, 2)])},
         {"monitor", monitor < 0 ? std::string() : std::to_string(monitor)},
@@ -170,17 +174,18 @@ std::vector<std::pair<std::string, std::string>> DisplayKeys() {
         {"vsync", v.vsync ? "1" : "0"},
         {"tearing", v.tearing ? "1" : "0"},
         {"frame_rate", std::to_string(v.frame_rate.load())},
-        {"render_resolution", std::string(RenderResolutionKeys[std::clamp(v.render_resolution.load(), 0, RenderResolutionCount - 1)])},
+        {"render_resolution", std::string(RenderResolutionKeys[std::clamp(g.render_resolution, 0, RenderResolutionCount - 1)])},
         {"sharpening", v.sharpening ? "1" : "0"},
         {"sharpening_strength", SharpeningNames[std::clamp(v.sharpening_strength.load(), 0, 2)]},
-        {"anisotropy", v.anisotropy ? std::to_string(v.anisotropy.load()) : std::string("off")},
-        {"texture_lod_bias", v.texture_lod_auto ? "auto" : "off"},
-        {"smaa", v.smaa ? "1" : "0"},
+        {"anisotropy", g.anisotropy ? std::to_string(g.anisotropy) : std::string("off")},
+        {"texture_lod_bias", g.texture_lod_auto ? "auto" : "off"},
+        {"smaa", g.smaa ? "1" : "0"},
         {"hdr", v.hdr ? "1" : "0"},
-        {"frame_generation", v.frame_generation ? "1" : "0"},
-        {"render_height", std::to_string(v.render_height.load())},
-        {"frame_rate_priority", v.frame_rate_priority ? "1" : "0"},
-        {"hd_textures", v.hd_textures ? "1" : "0"},
+        {"frame_generation", g.frame_generation ? "1" : "0"},
+        {"render_height", std::to_string(g.render_height)},
+        {"frame_rate_priority", g.frame_rate_priority ? "1" : "0"},
+        {"hd_textures", g.hd_textures ? "1" : "0"},
+        {"low_graphics", v.low_graphics_saved ? "1" : "0"},
         {"audio_volume", std::to_string(v.audio_volume.load())},
     };
     const int cheats = v.cheats;
@@ -317,6 +322,11 @@ void Load() {
         }
     }
     v.startup_monitor = v.monitor;
+    // Low graphics: settings.ini's choice, or RESOGUN_LOW_GRAPHICS (--low-graphics 0 or 1) for this run only.
+    // The preset's settings replace the others, which are kept in low_user for the next save.
+    bool low = v.low_graphics_saved;
+    if (const char* value = std::getenv("RESOGUN_LOW_GRAPHICS"); value && value[0]) low = Truthy(value);
+    if (SwitchLowGraphics(v, low, true)) std::puts("Settings: Low graphics is on (720-line scene, no SMAA, no HD textures)");
     std::scoped_lock lock{save_mutex};
     saved_keys = DisplayKeys();
     CopyToSaveFolder();
@@ -325,6 +335,13 @@ void Load() {
 void SaveDisplay() {
     std::scoped_lock lock{save_mutex};
     WriteDisplay();
+}
+
+void SetLowGraphics(bool on) {
+    std::scoped_lock lock{save_mutex};
+    auto& v = Get();
+    v.low_graphics_saved = on;
+    SwitchLowGraphics(v, on, false);
 }
 
 void SaveDisplayIfChanged() {

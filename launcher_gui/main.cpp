@@ -68,7 +68,7 @@ enum Id : int {
     ID_TABS = 100, ID_PLAY, ID_OPEN_FOLDER, ID_OPEN_LOGS, ID_STATUS,
     ID_BASE, ID_BASE_BROWSE, ID_UPDATE, ID_UPDATE_BROWSE, ID_DLC, ID_DLC_BROWSE, ID_SETUP, ID_SETUP_PROGRESS, ID_SETUP_STATUS,
     ID_WINDOW, ID_SIZE, ID_RENDER, ID_SIXTY, ID_SMAA, ID_SHARPEN, ID_VSYNC, ID_HDR, ID_INTRO, ID_MISSFLASH,
-    ID_MONITOR, ID_PRO, ID_SHARPNESS, ID_ANISO, ID_LOD, ID_FRAMEGEN, ID_VOLUME, ID_SPEAKERS, ID_TITLE_BACK,
+    ID_MONITOR, ID_PRO, ID_LOWGFX, ID_SHARPNESS, ID_ANISO, ID_LOD, ID_FRAMEGEN, ID_VOLUME, ID_SPEAKERS, ID_TITLE_BACK,
     ID_DEADZONE, ID_OUTER, ID_TRIGGER, ID_RUMBLE, ID_SWAP, ID_OPEN_SETTINGS, ID_DISPLAY_NOTE, ID_GRAPHICS_NOTE,
     ID_CHECK_UPDATES, ID_CHECK_NOW, ID_VERSION,
     ID_COLLECT, ID_TEX_COUNT, ID_SCALE, ID_BUILD, ID_TEX_PROGRESS, ID_TEX_STATUS, ID_USE_PACK,
@@ -463,7 +463,7 @@ const std::vector<Choice> miss_flash_modes = {{L"Off", "0"}, {L"On (original)", 
 const std::vector<Choice> window_modes = {{L"Borderless window (recommended)", "borderless"}, {L"Fullscreen", "fullscreen"}, {L"Window", "windowed"}};
 const std::vector<Choice> sizes = {{L"1280 x 720", "1280x720"}, {L"1600 x 900", "1600x900"}, {L"1920 x 1080", "1920x1080"},
                                    {L"2560 x 1440", "2560x1440"}, {L"3840 x 2160", "3840x2160"}};
-const std::vector<Choice> renders = {{L"Game's own (1920 x 1080 in 60 FPS mode)", "0"}, {L"1920 x 1080", "1080"},
+const std::vector<Choice> renders = {{L"Game's own (1920 x 1080 in 60 FPS mode)", "0"}, {L"960 x 540 (very low)", "540"}, {L"1280 x 720 (low)", "720"}, {L"1920 x 1080", "1080"},
                                      {L"2560 x 1440", "1440"}, {L"3200 x 1800", "1800"}, {L"3840 x 2160 (4K)", "2160"},
                                      {L"5120 x 2880 (5K, very demanding)", "2880"}};
 // settings.ini render_resolution: the game in PS4 Pro mode (its 4K output) or as on a PS4.
@@ -2082,19 +2082,25 @@ bool setting_on(const char* key, bool fallback) {
 // Greys out what does nothing with the other choices: the window size outside Window mode, render
 // resolution and 60 FPS mode outside PS4 Pro mode, sharpening strength with sharpening off.
 void update_option_states() {
-    const bool pro = combo_value(ID_PRO, pro_modes) == "4k";
+    // Low graphics takes over the console mode, render size, 60 FPS mode, anti-aliasing, filtering, HD textures
+    // and frame generation; the values below are kept in settings.ini and come back when it is off.
+    const bool low = checked(ID_LOWGFX);
+    const bool pro = combo_value(ID_PRO, pro_modes) == "4k" && !low;
+    for (int id : {ID_PRO, ID_SMAA, ID_ANISO, ID_LOD, ID_USE_PACK}) EnableWindow(controls[id], !low);
     EnableWindow(controls[ID_SIZE], combo_value(ID_WINDOW, window_modes) == "windowed");
     EnableWindow(controls[ID_RENDER], pro);
     EnableWindow(controls[ID_SIXTY], pro);
     EnableWindow(controls[ID_SHARPNESS], checked(ID_SHARPEN));
     std::error_code ec;
     const bool streamline = fs::exists(root / L"sl.interposer.dll", ec);
-    EnableWindow(controls[ID_FRAMEGEN], streamline);
+    EnableWindow(controls[ID_FRAMEGEN], streamline && !low);
     std::wstring note =
         L"Changes are saved at once and used from the next start of the game. While playing, press F10 (or hold "
         L"Options for 2 seconds) for the game's Display Settings, where window, VSync, render resolution up to 3200 x "
         L"1800 and the picture options change at once.";
-    if (!pro) note += L"\r\nConsole mode PS4 runs the game as on a base PS4: 30 FPS and its own 1080p size. Pick PS4 Pro for "
+    if (low) note += L"\r\nLow graphics is on: the game draws a 720-line scene in PS4 Pro mode (60 FPS mode kept) with SMAA, HD textures, extra "
+                     L"filtering and frame generation off. Your own choices for those return when you turn it off.";
+    else if (!pro) note += L"\r\nConsole mode PS4 runs the game as on a base PS4: 30 FPS and its own 1080p size. Pick PS4 Pro for "
                       L"60 FPS mode and render resolution.";
     else note += L" Console mode, 60 FPS mode and render sizes above 3200 x 1800 apply at the next start.";
     SetWindowTextW(controls[ID_DISPLAY_NOTE], note.c_str());
@@ -2112,6 +2118,7 @@ void load_option_controls() {
     const bool vsync = setting_on("vsync", true), tearing = setting_on("tearing", false);
     fill_combo(ID_VSYNC, vsync_modes, vsync ? "1,0" : tearing ? "0,1" : "0,0");
     check(ID_SIXTY, setting_on("frame_rate_priority", true));
+    check(ID_LOWGFX, setting_on("low_graphics", false));
     check(ID_SMAA, setting_on("smaa", false));
     check(ID_SHARPEN, setting_on("sharpening", true));
     std::string strength = settings.get("sharpening_strength", "default");
@@ -2166,6 +2173,7 @@ bool option_command(int id, int code) {
         break;
     }
     case ID_SIXTY: toggle("frame_rate_priority"); break;
+    case ID_LOWGFX: toggle("low_graphics"); break;
     case ID_SMAA: toggle("smaa"); break;
     case ID_SHARPEN: toggle("sharpening"); break;
     case ID_SHARPNESS: pick("sharpening_strength", sharpness); break;
@@ -2278,8 +2286,10 @@ void create_controls() {
     // settings.ini miss_shot_flash: the game's inverted full-screen flash on a missed swing (gpu/shim/resogun_miss_flash.h).
     row(PageDisplay, L"Miss-shot flash", 288, ID_MISSFLASH);
     add(PageDisplay, L"BUTTON", L"60 FPS mode (the game's frame rate priority, held on in every scene)", BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 324, 640, 22, ID_SIXTY);
-    add(PageDisplay, L"STATIC", L"", SS_LEFT, 30, 354, 650, 76, ID_DISPLAY_NOTE);
+        30, 346, 640, 22, ID_SIXTY);
+    // settings.ini low_graphics: the preset for weak PCs (gpu/shim/resogun_settings.h LowGraphicsPreset).
+    add(PageDisplay, L"BUTTON", L"Low graphics (for weak PCs)", BS_AUTOCHECKBOX | WS_TABSTOP, 30, 322, 640, 22, ID_LOWGFX);
+    add(PageDisplay, L"STATIC", L"", SS_LEFT, 30, 372, 650, 58, ID_DISPLAY_NOTE);
 
     // Graphics
     add(PageGraphics, L"BUTTON", L"Anti-aliasing (SMAA 1x at the render size)", BS_AUTOCHECKBOX | WS_TABSTOP, 30, 50, 640, 22, ID_SMAA);

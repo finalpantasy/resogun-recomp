@@ -151,9 +151,9 @@ std::atomic<bool> cheats_open{false};
 int cheat_row = 0;
 bool cheats_dirty = false;
 // Everybody's Golf has no aspect ratio or frame rate patch (Resogun's rows), so those are not listed.
-enum DisplayRow : int { RowMode, RowResolution, RowMonitor, RowVsync, RowRender, RowSixty, RowFrameGen, RowSharpen, RowSharpness, RowAniso, RowLod, RowSmaa, RowHd, RowHdr, RowVolume, RowCount };
+enum DisplayRow : int { RowMode, RowResolution, RowMonitor, RowVsync, RowLow, RowRender, RowSixty, RowFrameGen, RowSharpen, RowSharpness, RowAniso, RowLod, RowSmaa, RowHd, RowHdr, RowVolume, RowCount };
 // The render heights the panel steps through (settings.ini render_height; 0 is the game's own).
-constexpr std::array<int, 6> kRenderHeights = {0, 1080, 1440, 1800, 2160, 2880};
+constexpr std::array<int, 8> kRenderHeights = {0, 540, 720, 1080, 1440, 1800, 2160, 2880};
 extern "C" int runtime_game_golf_set_render_height(int height);
 extern "C" int runtime_game_golf_render_height_limit(void);
 
@@ -390,6 +390,10 @@ void ChangeDisplayRow(int row, int delta) {
         s.tearing = next == 2;
         break;
     }
+    case RowLow: // the render size goes live too, when PS4 Pro mode is running
+        ResogunSettings::SetLowGraphics(!s.low_graphics_saved);
+        runtime_game_golf_set_render_height(s.render_height);
+        break;
     case RowRender: { // live when the memory pool holds it, else for the next start
         const int i = ResogunGraphics::IndexOf(kRenderHeights, s.render_height.load(), 0);
         const int next = kRenderHeights[(i + delta + int(kRenderHeights.size())) % int(kRenderHeights.size())];
@@ -473,6 +477,18 @@ DisplayRowText DisplayRowAt(int row) {
                 "On waits for the monitor: no tearing, slightly more input delay. Off shows the newest frame "
                 "at each refresh, still without tearing. Off, tearing allowed shows each frame at once: the "
                 "least delay, and the only way past twice the refresh rate."};
+    case RowLow: {
+        std::string text = s.low_graphics_saved ? "On" : "Off";
+        if (s.low_graphics_saved != s.low_graphics || s.render_resolution != s.startup_render_resolution) {
+            text += "  (after restart)";
+        }
+        return {"Low graphics", text,
+                "For weak PCs: the game draws a 720-line scene (scaled to the window) in PS4 Pro mode, with "
+                "the 60 FPS mode kept, no SMAA, no HD textures, no extra texture filtering and no frame "
+                "generation. Your own values for those come back when this is turned off. Everything switches "
+                "at once except PS4 Pro mode, which needs a restart. While it is on, changes to those rows "
+                "last until the game closes."};
+    }
     case RowRender: {
         const int value = s.render_height.load(), limit = runtime_game_golf_render_height_limit();
         std::string text = value ? std::to_string(value * 16 / 9) + " x " + std::to_string(value)
