@@ -5,6 +5,14 @@ Each release's section becomes the text of its GitHub release (`tools/release_no
 without one does not publish. Keep each entry on one line: GitHub shows a line break in release
 text as a break. Sections from v0.15 down are from the Resogun runner this port is built on.
 
+## v0.1.13
+
+- Public game list: tick "List my game publicly when I host" on the Online tab (off by default) and your game shows up for other players, and Find public games lists the games others have posted, marked [public] with their player counts. The list lives on free public Nostr relays, a listing lasts 3 minutes and the host renews it every minute. A listing shows your invite code, and with it your internet address. A game is listed only when other players can reach it. Tested on this PC against the real Nostr relays (two of the four were down or slow during the test and the list still worked through the others); not tested between two homes
+- Volunteer server: `host.py --dedicated` runs the game's online server on a PC or cloud server where nobody plays, on Windows or Linux, and can list itself on the public list. `docs/multiplayer.md` has a guide for it with a free Oracle Cloud server and systemd. Tested with two copies of the game joining one Game Room and reaching the first tee
+- Relay for hosts whose router cannot open a port: the host and the joiners connect out to a relay and it passes the game's traffic between them. There is no relay yet. Someone has to deploy the Worker in `relay/` to Cloudflare's free plan (steps in `relay/README.md`), and everyone pastes its address into the new Relay box on the Online tab. Without one, relay codes do nothing. The free plan carries about 7 to 19 player-hours a day in total (`docs/multiplayer.md`, Relay capacity). Tested on a local copy of the Worker, not deployed on Cloudflare
+- Launcher: the Online tab has the public list option, Find public games and the Relay box. Pasting a relay code into Join starts the relay tunnel by itself. Relay codes use the normal invite format with a reserved address range, so old codes work as before, and older launchers cannot use a relay code. The launcher window itself was not clicked through in testing
+- Known problem, still open: the black flash on impact in rain (issue 6). Nothing in this release changes it
+
 ## v0.1.12
 
 - With Online set to Off, the game no longer says at every start that it could not connect to the PlayStation Store to get S Ticket purchase data (issue 7). Online Off now signs the game in to a private server on this PC that only this PC can reach, as the collab cups already did, so the online modes also open for solo play. If that server cannot start, the game starts signed out as before
