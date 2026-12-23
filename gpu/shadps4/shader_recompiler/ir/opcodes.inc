@@ -111,6 +111,7 @@ OPCODE(UndefF32,                                            F32,                
 OPCODE(UndefU64,                                            U64,                                                                                            )
 
 // Buffer operations
+OPCODE(BufferElement,                                       U32,            Opaque,         U32,                                                            )
 OPCODE(LoadBufferU8,                                        U8,             Opaque,         Opaque,                                                         )
 OPCODE(LoadBufferU16,                                       U16,            Opaque,         Opaque,                                                         )
 OPCODE(LoadBufferU32,                                       U32,            Opaque,         Opaque,                                                         )

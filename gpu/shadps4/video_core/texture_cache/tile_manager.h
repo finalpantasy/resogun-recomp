@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <boost/container_hash/hash.hpp>
@@ -58,6 +60,7 @@ private:
                               const vk::DescriptorBufferInfo& params, u32 dim_x);
 
     vk::Pipeline GetTilingPipeline(const ImageInfo& info, bool is_tiler);
+    vk::UniquePipeline CreateTilingPipeline(const TilingKey& key) const;
 
 private:
     const Vulkan::Instance& instance;
@@ -67,6 +70,8 @@ private:
     vk::UniqueDescriptorSetLayout desc_layout;
     vk::UniquePipelineLayout pl_layout;
     std::unordered_map<TilingKey, vk::UniquePipeline, TilingKey::Hash> tiling_pipelines;
+    std::mutex tiling_mutex; ///< resogun: the prewarm thread fills tiling_pipelines too
+    std::thread prewarm_thread;
 };
 
 } // namespace VideoCore

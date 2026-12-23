@@ -56,9 +56,19 @@ public:
         static const bool snap = std::getenv("RESOGUN_VBLANK_HZ") == nullptr;
         return DisplayPeriod(GetVblankFrequency(), snap);
     }
+    // A display at a whole multiple of it (240 Hz at 60) snaps to every Nth refresh the same
+    // way (DisplayMultiple).
     static std::chrono::nanoseconds DisplayPeriod(double hz, bool snap) {
         static const double display = ResogunWindowRefreshRate();
-        return std::chrono::nanoseconds(s64(1e9 / (snap && std::abs(display - hz) < 0.5 ? display : hz) + 0.5));
+        const int n = DisplayMultiple(display, hz);
+        return std::chrono::nanoseconds(s64(1e9 / (snap && n ? display / n : hz) + 0.5));
+    }
+    // How many refreshes of a display at `display` Hz make one vblank at `hz`: 1 within 0.5 Hz,
+    // N (2 to 4) when the display runs within 0.5 Hz a refresh of N times the rate, else 0.
+    static int DisplayMultiple(double display, double hz) {
+        if (display <= 0 || hz <= 0) return 0;
+        const int n = int(display / hz + 0.5);
+        return n >= 1 && n <= 4 && std::abs(display - n * hz) < 0.5 * n ? n : 0;
     }
     bool IsCopyGpuBuffers() { static const auto value = Flag("RESOGUN_COPY_GPU_BUFFERS", false); return value; }
     bool IsDirectMemoryAccessEnabled() { static const auto value = Flag("RESOGUN_DIRECT_MEMORY_ACCESS", false); return value; }

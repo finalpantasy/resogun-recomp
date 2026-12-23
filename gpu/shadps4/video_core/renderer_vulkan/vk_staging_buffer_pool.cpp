@@ -5,7 +5,13 @@
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -23,13 +29,77 @@ namespace {
 
 // resogun: staging memory is populated (allocated and cleared) by the kernel on first CPU access,
 // ~2 ms per 16 MiB block. Streaming bursts a few seconds apart re-created the blocks trimmed
-// in between and copies into them ran at 0.3 GB/s (stutter). Blocks now live 30 s idle, the
-// upload ring keeps RESOGUN_STAGING_KEEP_MB (512) and is populated at startup.
+// in between and copies into them ran at 0.3 GB/s (stutter). Blocks now live 30 s idle.
+// A course or 3D menu load reads and detiles ~900 MB of textures in one frame, each through its
+// own range of the upload ring and of the detile (device-local) ring, and nothing is reusable
+// before that frame is submitted. Creating that memory on demand took ~270 ms of a 616 ms frame
+// (49 device buffers at ~4 ms, 46 host buffers at ~1.3 ms). Both rings now use 64 MiB blocks,
+// which take most textures (many are over 16 MiB), and are made at startup and kept. Sizes follow
+// the machine, so a small GPU or PC is not left short for the game's own data: the upload ring is
+// 1/16 of RAM and the detile ring 1/6 of the GPU memory budget, each at most 1 GiB, in whole
+// blocks (16 GB RAM and an 8 GB card give 1 GiB each; 8 GB RAM gives 448 MiB, a 4 GB card
+// 576 MiB). Where little memory is free at startup the upload ring is smaller, down to 256 MiB: the
+// game takes about 6 GB more, and once Windows starts to swap, menus and loads froze for up to 11 s,
+// far worse than making blocks during a burst. A burst larger than the rings adds 64 MiB blocks, released after 30 s idle.
+// RESOGUN_STAGING_KEEP_MB and RESOGUN_STAGING_DEVICE_MB set them in MiB; 0, or a share under one
+// block, gives the previous on-demand 16 MiB blocks for that ring.
 constexpr u64 RING_IDLE_FRAMES = 3000;
 constexpr u64 LARGE_IDLE_FRAMES = 3000;
 constexpr u64 PREWARM_BLOCKS = 8;
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
+constexpr u64 LARGE_BLOCK_SIZE = 64_MB;
+constexpr u64 READBACK_KEEP = 512_MB;
+constexpr u64 MAX_RESERVE = 1024_MB;
+
+u64 SystemMemoryBytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{.dwLength = sizeof(status)};
+    return GlobalMemoryStatusEx(&status) ? status.ullTotalPhys : 0;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && page > 0 ? u64(pages) * u64(page) : 0;
+#endif
+}
+
+/// Memory that programs can still take without swapping; the largest number when unknown.
+u64 FreeMemoryBytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{.dwLength = sizeof(status)};
+    if (GlobalMemoryStatusEx(&status)) {
+        return status.ullAvailPhys;
+    }
+#else
+    if (std::FILE* const file = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        unsigned long long kib = 0;
+        bool found = false;
+        while (!found && std::fgets(line, sizeof(line), file)) {
+            found = std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1;
+        }
+        std::fclose(file);
+        if (found) {
+            return kib << 10;
+        }
+    }
+#endif
+    return ~u64{0};
+}
+
+/// The upload ring's share of the machine's memory.
+u64 UploadShare(u64 total, u64 free) {
+    constexpr u64 GameNeeds = 6144_MB, Least = 256_MB;
+    const u64 spare = free > GameNeeds ? free - GameNeeds : 0;
+    return (std::min)(total / 16, (std::max)(spare / 4, Least));
+}
+
+/// Blocks of LARGE_BLOCK_SIZE for a ring: the variable's MiB if set, else the machine's share.
+u64 ReserveBlocks(const char* name, u64 share) {
+    if (const char* env = std::getenv(name)) {
+        return std::strtoull(env, nullptr, 10) * 1_MB / LARGE_BLOCK_SIZE;
+    }
+    return (std::min)(share, MAX_RESERVE) / LARGE_BLOCK_SIZE;
+}
 
 u64 RoundAllocationSize(u64 size) {
     const u64 step = std::max(std::bit_floor(size) / 4, LARGE_MIN_GRANULARITY);
@@ -40,18 +110,47 @@ u64 RoundAllocationSize(u64 size) {
 
 StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
-    const char* env = std::getenv("RESOGUN_STAGING_KEEP_MB");
-    keep_blocks = (env ? std::strtoull(env, nullptr, 10) : 512) * 1_MB / BLOCK_SIZE;
-    Ring& ring = rings[u32(MemoryType::HostUncached)];
-    for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
-        auto& block = ring.blocks.emplace_back(Block{
-            .buffer = std::make_unique<VideoCore::StreamBuffer>(
-                instance, scheduler, MemoryType::HostUncached, BLOCK_SIZE),
-            .last_used_frame = frame,
-        });
-        if (!block.buffer->mapped_data.empty()) {
-            std::memset(block.buffer->mapped_data.data(), 0, block.buffer->mapped_data.size());
+    for (Ring& ring : rings) {
+        ring.block_size = BLOCK_SIZE;
+        ring.keep_blocks = READBACK_KEEP / BLOCK_SIZE;
+    }
+    const auto prewarm = [&](MemoryType type, u64 blocks, bool populate) {
+        Ring& ring = rings[u32(type)];
+        for (u64 i = 0; i < blocks; ++i) {
+            auto& block = ring.blocks.emplace_back(Block{
+                .buffer = std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type,
+                                                                    ring.block_size),
+                .last_used_frame = frame,
+            });
+            if (populate && !block.buffer->mapped_data.empty()) {
+                std::memset(block.buffer->mapped_data.data(), 0, block.buffer->mapped_data.size());
+            }
         }
+    };
+
+    Ring& upload = rings[u32(MemoryType::HostUncached)];
+    const u64 free_memory = FreeMemoryBytes();
+    const u64 upload_blocks =
+        ReserveBlocks("RESOGUN_STAGING_KEEP_MB", UploadShare(SystemMemoryBytes(), free_memory));
+    const u64 device_blocks =
+        ReserveBlocks("RESOGUN_STAGING_DEVICE_MB", instance.GetTotalMemoryBudget() / 6);
+    std::printf("Staging: %llu MiB upload ring, %llu MiB detile ring reserved\n",
+                static_cast<unsigned long long>(upload_blocks * LARGE_BLOCK_SIZE / 1_MB),
+                static_cast<unsigned long long>(device_blocks * LARGE_BLOCK_SIZE / 1_MB));
+    if (const u64 keep = upload_blocks) {
+        upload.block_size = LARGE_BLOCK_SIZE;
+        upload.keep_blocks = keep;
+        prewarm(MemoryType::HostUncached, keep, true);
+    } else {
+        upload.keep_blocks = 0;
+        prewarm(MemoryType::HostUncached, PREWARM_BLOCKS, true);
+    }
+
+    Ring& device = rings[u32(MemoryType::DeviceLocal)];
+    if (const u64 keep = device_blocks) {
+        device.block_size = LARGE_BLOCK_SIZE;
+        device.keep_blocks = keep;
+        prewarm(MemoryType::DeviceLocal, keep, false);
     }
 }
 
@@ -60,7 +159,7 @@ StagingBufferPool::~StagingBufferPool() = default;
 StagingBufferRef StagingBufferPool::Request(u64 size, MemoryType type, u64 alignment,
                                             bool deferred) {
     Ring& ring = rings[u32(type)];
-    if (deferred || size > BLOCK_SIZE) {
+    if (deferred || size > ring.block_size) {
         return RequestLarge(size, type, deferred);
     }
     return RequestFromRing(ring, size, alignment, type);
@@ -83,8 +182,8 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
 
     if (!best) {
         best = &ring.blocks.emplace_back(Block{
-            .buffer =
-                std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type, BLOCK_SIZE),
+            .buffer = std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type,
+                                                                ring.block_size),
             .last_used_frame = frame,
         });
         ring.current = ring.blocks.size() - 1;
@@ -174,7 +273,8 @@ void StagingBufferPool::TrimRing(Ring& ring) {
     auto& blocks = ring.blocks;
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
-        if (blocks.size() <= keep_blocks || frame - block.last_used_frame < RING_IDLE_FRAMES ||
+        if (blocks.size() <= ring.keep_blocks ||
+            frame - block.last_used_frame < RING_IDLE_FRAMES ||
             !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
         }

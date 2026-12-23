@@ -150,6 +150,7 @@ void BufferCache::ExtendWriteFault(VAddr device_addr) {
 }
 
 static bool PerfDiag();
+extern "C" void runtime_describe_address(char* out, size_t size, uintptr_t address);
 // resogun (RESOGUN_PERF_DIAG): CPU write faults that downloaded GPU data, and how many of them
 // hit a byte the GPU wrote (the rest only share its 4 KiB page).
 static std::atomic<u64> write_downloads{0}, write_downloads_inside{0};
@@ -195,18 +196,18 @@ static bool PerfDiag() {
 // resogun (RESOGUN_PERF_DIAG): the last GPU writer of each 4 KiB page (ResogunStats::
 // gpu_write_tag when it was bound for writing) and the size of that binding.
 struct GpuWriterNote {
-    u64 tag, size;
+    u64 tag, size, tick;
 };
 static std::mutex gpu_writers_mutex;
 static std::unordered_map<u64, GpuWriterNote> gpu_writers;
-static void NoteGpuWrite(VAddr address, u64 size) {
+static void NoteGpuWrite(VAddr address, u64 size, u64 tick) {
     if (!PerfDiag()) {
         return;
     }
     std::scoped_lock lock{gpu_writers_mutex};
     const u64 first = address >> 12, last = std::min((address + size - 1) >> 12, first + 1023);
     for (u64 page = first; page <= last; ++page) {
-        gpu_writers[page] = {ResogunStats::gpu_write_tag, size};
+        gpu_writers[page] = {ResogunStats::gpu_write_tag, size, tick};
     }
 }
 static GpuWriterNote GpuWriterOf(VAddr address) {
@@ -303,9 +304,31 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
     runtime.CopyBuffer(arena, download.buffer, copies);
     const auto finish_start = std::chrono::steady_clock::now();
+    const u64 copy_tick = scheduler.CurrentTick();
+    const u64 gpu_tick = scheduler.GetWorkSemaphore()->KnownGpuTick();
+    const u64 fault_rip = ResogunStats::fault_rip.load(std::memory_order_relaxed);
     scheduler.Finish();
-    NoteReadback(arena_base + copies[0].srcOffset, total_size_bytes,
-                 std::chrono::steady_clock::now() - finish_start);
+    const auto waited = std::chrono::steady_clock::now() - finish_start;
+    // resogun (RESOGUN_PERF_DIAG): a long wait, the reader, and how far the GPU was from the
+    // writer's submission (written at tick W, GPU done G, copy recorded in C).
+    if (PerfDiag() && waited > std::chrono::milliseconds(8)) {
+        const VAddr first = arena_base + copies[0].srcOffset;
+        const GpuWriterNote writer = GpuWriterOf(first);
+        char reader[160] = "no fault";
+        if (const u64 rip = fault_rip & ~(1ull << 63)) {
+            runtime_describe_address(reader, sizeof(reader), rip);
+        }
+        std::printf("Buffer readback wait: %.1f ms, %llu bytes at %#llx by %s (%s); writer %016llx "
+                    "at tick %llu, GPU done %llu, copy tick %llu\n",
+                    std::chrono::duration<double, std::milli>(waited).count(),
+                    static_cast<unsigned long long>(total_size_bytes),
+                    static_cast<unsigned long long>(first), fault_rip >> 63 ? "write" : "read",
+                    reader, static_cast<unsigned long long>(writer.tag),
+                    static_cast<unsigned long long>(writer.tick),
+                    static_cast<unsigned long long>(gpu_tick),
+                    static_cast<unsigned long long>(copy_tick));
+    }
+    NoteReadback(arena_base + copies[0].srcOffset, total_size_bytes, waited);
 
     download.buffer->Invalidate(download.offset, download.size);
     for (const auto& copy : copies) {
@@ -454,7 +477,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
-        NoteGpuWrite(device_addr, size);
+        NoteGpuWrite(device_addr, size, scheduler.CurrentTick());
     }
     return {arena, arena->Offset(device_addr)};
 }
@@ -584,17 +607,35 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     }
     ResogunStats::Timer timer{ResogunStats::t_resident};
 
-    const vk::MemoryAllocateInfo alloc_info = {
-        .allocationSize = resident_blocks << block_shift,
-        .memoryTypeIndex = arena_memory_type_index,
+    // resogun: backing memory comes from 64 MiB chunks; it is never released. A 3D menu or course
+    // load used to make ~270 allocations of ~140 KiB here in one frame, ~0.34 ms each (92 ms).
+    // Every range is whole blocks, so offsets in a chunk keep the buffer's alignment.
+    constexpr u64 RESIDENT_CHUNK = 64_MB;
+    const u64 needed = u64(resident_blocks) << block_shift;
+    const auto allocate = [&](u64 size) {
+        return Vulkan::Check(instance.GetDevice().allocateMemory(vk::MemoryAllocateInfo{
+            .allocationSize = size,
+            .memoryTypeIndex = arena_memory_type_index,
+        }));
     };
-    const auto device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
+    vk::DeviceMemory device_memory;
+    u64 memory_offset{};
+    if (needed > RESIDENT_CHUNK / 4) {
+        device_memory = allocate(needed);
+    } else {
+        if (!resident_chunk || resident_chunk_used + needed > RESIDENT_CHUNK) {
+            resident_chunk = allocate(RESIDENT_CHUNK);
+            resident_chunk_used = 0;
+        }
+        device_memory = resident_chunk;
+        memory_offset = resident_chunk_used;
+        resident_chunk_used += needed;
+    }
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
         staging_pool.Request(resident_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
 
-    u64 memory_offset{};
     ArenaBinds* binds = BindsForArena(arena);
     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
     u64 offset = staging.offset;
@@ -633,13 +674,35 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes{};
     const Buffer* src_buffer{};
+    // resogun: uploads cover whole pages. Eagle City binds a 128 KiB buffer that ends 0xe0 bytes
+    // before a 256x256 R16F terrain target the game reads back every frame, on the same page, and
+    // each upload of that page waited for the GPU (2,300 waits in six holes, 5-15 ms each: the
+    // stutter while a ball flies and lands). A read-only upload waits only for copies over the
+    // bytes it binds; the rest of the page is copied as it is (through the backing view, which
+    // does not fault) and marked CPU-modified again, so a later upload that needs those bytes
+    // still gets the GPU's version. Page protection is left alone (dropping the readback's page
+    // watch instead made geometry flash black). RESOGUN_UPLOAD_PAGE_WAITS=1 waits as before.
+    static const bool page_waits = [] {
+        const char* e = std::getenv("RESOGUN_UPLOAD_PAGE_WAITS");
+        return e && e[0] == '1';
+    }();
+    SkippedRanges skipped;
+    const bool narrow = !is_written && !page_waits;
     memory_tracker->ForEachUploadRange(
         device_addr, size, is_written,
         [&](u64 addr, u64 size) {
             copies.emplace_back(total_size_bytes, addr, size);
             total_size_bytes += size;
         },
-        [&] { src_buffer = UploadCopies(arena, copies, total_size_bytes); });
+        [&] {
+            src_buffer = narrow ? UploadCopies(arena, copies, total_size_bytes, device_addr,
+                                               device_addr + size, &skipped)
+                                : UploadCopies(arena, copies, total_size_bytes);
+        });
+    // After ForEachUploadRange: it holds the region locks while uploading.
+    for (const auto& [address, bytes] : skipped) {
+        memory_tracker->MarkRegionAsCpuModified(address, bytes);
+    }
 
     if (src_buffer) {
         runtime.CopyBuffer(src_buffer, arena, copies);
@@ -651,13 +714,33 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
 }
 
 const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::BufferCopy> copies,
-                                        size_t total_size_bytes) {
+                                        size_t total_size_bytes, VAddr needed, VAddr needed_end,
+                                        SkippedRanges* skipped) {
     if (copies.empty()) {
         return nullptr;
     }
     // Resolve before launching host copies: a copy-thread fault could deadlock submission.
     for (const auto& copy : copies) {
-        texture_cache.ResolveReadbacks(copy.dstOffset, copy.size, true, ReadbackSource::BufferUpload);
+        if (!skipped) {
+            texture_cache.ResolveReadbacks(copy.dstOffset, copy.size, true,
+                                           ReadbackSource::BufferUpload);
+            continue;
+        }
+        // resogun: see SynchronizeMemory. The copy threads read the backing view.
+        const VAddr copy_end = copy.dstOffset + copy.size;
+        const VAddr begin = std::clamp<VAddr>(needed, copy.dstOffset, copy_end);
+        const VAddr end = std::clamp<VAddr>(needed_end, begin, copy_end);
+        if (end > begin) {
+            texture_cache.ResolveReadbacks(begin, end - begin, true, ReadbackSource::BufferUpload,
+                                           true);
+        }
+        if (begin > copy.dstOffset &&
+            texture_cache.ReadbackBlocksRead(copy.dstOffset, begin - copy.dstOffset)) {
+            skipped->emplace_back(copy.dstOffset, begin - copy.dstOffset);
+        }
+        if (copy_end > end && texture_cache.ReadbackBlocksRead(end, copy_end - end)) {
+            skipped->emplace_back(end, copy_end - end);
+        }
     }
     ResogunStats::buffer_upload_bytes.fetch_add(total_size_bytes, std::memory_order_relaxed);
     const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);

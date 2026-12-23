@@ -452,6 +452,10 @@ U16 IREmitter::LoadBufferU16(const Value& handle, const Value& address, BufferIn
     return Inst<U16>(Opcode::LoadBufferU16, Flags{info}, handle, address);
 }
 
+U32 IREmitter::BufferElement(const Value& handle, const U32& index) {
+    return Inst<U32>(Opcode::BufferElement, handle, index);
+}
+
 Value IREmitter::LoadBufferU32(int num_dwords, const Value& handle, const Value& address,
                                BufferInstInfo info) {
     switch (num_dwords) {

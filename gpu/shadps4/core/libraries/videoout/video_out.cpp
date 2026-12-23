@@ -19,6 +19,9 @@
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 // resogun: settings.ini frame_rate onto the engine's frame clock, at each flip (src/runtime_game.c).
 extern "C" void runtime_game_frame_rate(void);
+// resogun: the time from a button press to its picture (src/runtime_press.c)
+extern "C" uint64_t runtime_press_now(void);
+extern "C" unsigned runtime_press_submit(uint64_t us);
 
 namespace Libraries::VideoOut {
 
@@ -182,7 +185,8 @@ s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode
     LOG_DEBUG(Lib_VideoOut, "bufferIndex = {}, flipMode = {}, flipArg = {}", bufferIndex, flipMode,
               flipArg);
 
-    if (!driver->SubmitFlip(port, bufferIndex, flipArg)) {
+    if (!driver->SubmitFlip(port, bufferIndex, flipArg, false,
+                            runtime_press_submit(runtime_press_now()))) {
         LOG_ERROR(Lib_VideoOut, "Flip queue is full");
         return ORBIS_VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
     }
@@ -354,6 +358,7 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
+    const u32 press = runtime_press_submit(runtime_press_now());
     Platform::IrqC::Instance()->RegisterOnce(
         Platform::InterruptId::GfxFlip, [=](Platform::InterruptId irq) {
             ASSERT_MSG(irq == Platform::InterruptId::GfxFlip, "An unexpected IRQ occured");
@@ -367,7 +372,7 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
                                 port->buffer_labels[buf_id]);
                 }
             }
-            const auto result = driver->SubmitFlip(port, buf_id, flip_arg, true);
+            const auto result = driver->SubmitFlip(port, buf_id, flip_arg, true, press);
             ASSERT_MSG(result, "EOP flip submission failed");
         });
 

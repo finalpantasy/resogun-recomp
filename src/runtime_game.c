@@ -704,6 +704,164 @@ int runtime_game_golf_resolution(unsigned char *image) {
     return 1;
 }
 
+/* Everybody's Golf 1.17, issue #6 (one-frame black, white or tinted course, dark triangles): the
+ * frame render (0xfb8a60) first resets its graphics context (call at 0xfb8bda to 0xfb33f0), which
+ * binds pixel shader buffers from descriptors cached in the render object: constant buffer 1 from
+ * +0x2338 (0x1087e50: engine, stage, slot, descriptor) and buffers 0x78..0x7b from +0x2348,
+ * +0x2358, +0x2368 and +0x2378 (0x10877f0, same arguments). Only then does it take this frame's
+ * blocks for them from the frame arena (0xfb8be9, 0xfb8c74, 0xfb8e17, 0xfb901c, 0xfb9074), fill
+ * them and write the new descriptors (ending at 0xfb8c64 and 0xfb90b4). A draw recorded under that
+ * reset reads last frame's blocks, in the other arena. A PS4 GPU has run it before the CPU starts
+ * the next frame there; this runtime's GPU thread can run it after the next frame's data has
+ * landed in those blocks. Patched: after each set of descriptors is written, a stub binds them
+ * again (same engine, stage and slots), so the reset's stale bindings never reach a draw.
+ * RESOGUN_GOLF_CB_ORDER=0 leaves the game as it is. */
+typedef struct { uint64_t function; uint32_t slot, offset; } GolfRebind;
+
+/* Replaces the two 11-byte stores at `site` (22 bytes) with a jump to a stub that does them, calls
+ * each rebind with the graphics context's constant update engine ([rbx-0x1e8]+0x2e8), stage 1 (pixel
+ * shader), its slot and r13+offset, and jumps back after the stores. At both sites rbx is the
+ * thread block and r13 the render object. Every general and vector register (ymm0..15, whole)
+ * comes back as it was, and the stack below rsp is left alone. */
+static int golf_rebind_stub(unsigned char *image, uint32_t site_offset, const GolfRebind *calls, int count) {
+    unsigned char *stub=runtime_low_map(4096,PROT_READ|PROT_WRITE|PROT_EXEC), *p=stub;
+    if (!stub) return 0;
+    unsigned char *site=image+site_offset;
+    const uint64_t back=(uint64_t)(uintptr_t)(site+22);
+    static const unsigned char save[]={
+        0x48,0x8d,0x64,0x24,0x80,         /* lea rsp, [rsp-128]: past any red zone */
+        0x55,                             /* push rbp */
+        0x48,0x89,0xe5,                   /* mov rbp, rsp */
+        0x48,0x83,0xe4,0xe0,              /* and rsp, -32 */
+        0x48,0x81,0xec,0x00,0x02,0x00,0x00, /* sub rsp, 0x200: ymm0..ymm15 */
+    };
+    static const unsigned char push[]={
+        0x50,0x51,0x52,0x56,0x57,         /* push rax, rcx, rdx, rsi, rdi */
+        0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53, /* push r8, r9, r10, r11 */
+        0x48,0x83,0xec,0x08,              /* sub rsp, 8: 16-byte aligned for the call */
+    };
+    static const unsigned char pop[]={
+        0x48,0x83,0xc4,0x08,              /* add rsp, 8 */
+        0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58, /* pop r11, r10, r9, r8 */
+        0x5f,0x5e,0x5a,0x59,0x58,         /* pop rdi, rsi, rdx, rcx, rax */
+    };
+    static const unsigned char restore[]={
+        0x48,0x89,0xec,                   /* mov rsp, rbp */
+        0x5d,                             /* pop rbp */
+        0x48,0x8d,0xa4,0x24,0x80,0x00,0x00,0x00, /* lea rsp, [rsp+128] */
+    };
+    memcpy(p,site,22); p+=22;                               /* the two stores the jump replaces */
+    memcpy(p,save,sizeof save); p+=sizeof save;
+    for (int r=0; r<16; ++r) {                              /* vmovups [rsp+32*r], ymm<r> */
+        const uint32_t at=32u*(uint32_t)r;
+        *p++=0xc5; *p++=r<8 ? 0xfc : 0x7c; *p++=0x11; *p++=(unsigned char)(0x84|(r&7)<<3); *p++=0x24;
+        memcpy(p,&at,4); p+=4;
+    }
+    memcpy(p,push,sizeof push); p+=sizeof push;
+    for (int i=0; i<count; ++i) {
+        static const unsigned char engine[]={
+            0x48,0x8b,0xbb,0x18,0xfe,0xff,0xff, /* mov rdi, [rbx-0x1e8]: the graphics context */
+            0x48,0x81,0xc7,0xe8,0x02,0x00,0x00, /* add rdi, 0x2e8: its constant update engine */
+            0xbe,0x01,0x00,0x00,0x00,         /* mov esi, 1: pixel shader */
+        };
+        memcpy(p,engine,sizeof engine); p+=sizeof engine;
+        *p++=0xba; memcpy(p,&calls[i].slot,4); p+=4;        /* mov edx, slot */
+        *p++=0x49; *p++=0x8d; *p++=0x8d; memcpy(p,&calls[i].offset,4); p+=4; /* lea rcx, [r13+offset] */
+        *p++=0x48; *p++=0xb8; memcpy(p,&calls[i].function,8); p+=8; /* mov rax, function */
+        *p++=0xff; *p++=0xd0;                               /* call rax */
+    }
+    memcpy(p,pop,sizeof pop); p+=sizeof pop;
+    for (int r=0; r<16; ++r) {                              /* vmovups ymm<r>, [rsp+32*r] */
+        const uint32_t at=32u*(uint32_t)r;
+        *p++=0xc5; *p++=r<8 ? 0xfc : 0x7c; *p++=0x10; *p++=(unsigned char)(0x84|(r&7)<<3); *p++=0x24;
+        memcpy(p,&at,4); p+=4;
+    }
+    memcpy(p,restore,sizeof restore); p+=sizeof restore;
+    *p++=0xff; *p++=0x25; memset(p,0,4); p+=4;              /* jmp [rip]: back after the stores */
+    memcpy(p,&back,8);
+    const uint64_t to=(uint64_t)(uintptr_t)stub;
+    site[0]=0xff; site[1]=0x25; memset(site+2,0,4);         /* jmp [rip]: the stub */
+    memcpy(site+6,&to,8);
+    memset(site+14,0x90,8);
+    return 1;
+}
+
+int runtime_game_golf_cb_order(unsigned char *image) {
+    const char *env=getenv("RESOGUN_GOLF_CB_ORDER");
+    if (!clock_foreign || (env && env[0]=='0')) return 0;
+    static const unsigned char at_c59[22]={0x41,0xc7,0x85,0x44,0x23,0x00,0x00,0xac,0x7f,0x07,0x20,  /* mov [r13+0x2344], 0x20077fac */
+                                          0x41,0xc7,0x85,0x40,0x23,0x00,0x00,0x5c,0x00,0x00,0x00}, /* mov [r13+0x2340], 0x5c */
+                               at_0a9[22]={0x41,0xc7,0x85,0x84,0x23,0x00,0x00,0x04,0x72,0x02,0x20,  /* mov [r13+0x2384], 0x20027204 */
+                                          0x41,0xc7,0x85,0x80,0x23,0x00,0x00,0x04,0x00,0x00,0x00}, /* mov [r13+0x2380], 4 */
+                               at_bda[5]={0xe8,0x11,0xa8,0xff,0xff},                            /* call 0xfb33f0 */
+                               prologue[4]={0x55,0x48,0x89,0xe5};                               /* push rbp; mov rbp, rsp */
+    if (memcmp(image+0xfb8c59,at_c59,22) || memcmp(image+0xfb90a9,at_0a9,22) || memcmp(image+0xfb8bda,at_bda,5) ||
+        memcmp(image+0x1087e50,prologue,4) || memcmp(image+0x10877f0,prologue,4)) {
+        puts("Constant buffer order: the frame render is not where eboot 1.17 has it; not patched");
+        return 0;
+    }
+    const uint64_t constants=(uint64_t)(uintptr_t)(image+0x1087e50), buffers=(uint64_t)(uintptr_t)(image+0x10877f0);
+    const GolfRebind first[]={{constants,1,0x2338}},
+                     second[]={{buffers,0x78,0x2348},{buffers,0x79,0x2358},{buffers,0x7a,0x2368},{buffers,0x7b,0x2378}};
+    if (!golf_rebind_stub(image,0xfb8c59,first,1)) return 0;
+    if (!golf_rebind_stub(image,0xfb90a9,second,4)) return 0;
+    puts("Constant buffer order: the frame render binds this frame's constant block and buffers (issue #6 fix; RESOGUN_GOLF_CB_ORDER=0 turns it off)");
+    return 1;
+}
+
+/* Everybody's Golf 1.17: the wind of an online round. Each hole's wind update (0x601120) re-seeds
+ * its xorshift128 (+0x6c..+0x78) when the hole's settings or the date change. In the online modes
+ * (0x2ec48 of [0x2c9a068] from 14 to 25) the seed is the title clock's date ((2017 - year) & 7 << 26,
+ * month << 22, day << 17) and two bits of the settings (0x601276-0x6012db), spread by the MT
+ * initialization from 0x6012e8. On PSN every room had one wind a day; the local title server's date
+ * stays 2018-09-14, so every room had the same wind every day. Patched: 0x6012de jumps to a stub
+ * that makes the two stores it replaces, XORs in a hash of the room the game is in, and goes on
+ * with the imul. Everyone in a room has its id, so they share the wind; out of a room the hash is 0
+ * and the seed is the game's own. GOLF_ROOM_WIND=0 leaves the code alone. */
+static volatile uint32_t *golf_room_wind;
+
+void runtime_game_golf_wind_room(uint64_t room) {
+    if (!golf_room_wind) return;
+    uint64_t z=room;
+    if (z) {   /* splitmix64's finalizer: rooms counted 1, 2, 3 still get unrelated winds */
+        z=(z^z>>30)*0xbf58476d1ce4e5b9ull;
+        z=(z^z>>27)*0x94d049bb133111ebull;
+        z^=z>>31;
+        z=(uint32_t)(z^z>>32);
+        if (!z) z=1;
+    }
+    if (__atomic_exchange_n(golf_room_wind,(uint32_t)z,__ATOMIC_RELEASE)!=(uint32_t)z && z)
+        printf("Wind: room %016llx seeds the wind with %08x\n",(unsigned long long)room,(unsigned)z);
+}
+
+int runtime_game_golf_room_wind(unsigned char *image) {
+    const char *off=getenv("GOLF_ROOM_WIND");
+    if (!clock_foreign || (off && !strcmp(off,"0"))) return 0;
+    static const unsigned char at_de[16]={0x45,0x89,0x44,0x24,0x64, 0x45,0x89,0x44,0x24,0x68,
+                                          0x69,0xc9,0x65,0x89,0x07,0x6c};
+    if (memcmp(image+0x6012de,at_de,sizeof at_de)) {
+        puts("Wind: the seed is not where eboot 1.17 makes it; online rooms keep the date's wind");
+        return 0;
+    }
+    unsigned char *stub=runtime_low_map(4096,PROT_READ|PROT_WRITE|PROT_EXEC), *p=stub;
+    if (!stub) return 0;
+    golf_room_wind=(volatile uint32_t *)(stub+4088);
+    *golf_room_wind=0;
+    memcpy(p,at_de,10); p+=10;                              /* the two stores */
+    const int32_t disp=(int32_t)((stub+4088)-(p+6));
+    *p++=0x33; *p++=0x0d; memcpy(p,&disp,4); p+=4;          /* xor ecx, [rip+disp]: the room's hash */
+    memcpy(p,at_de+10,6); p+=6;                             /* imul ecx, ecx, 0x6c078965 */
+    const uint64_t back=(uint64_t)(uintptr_t)(image+0x6012ee), to=(uint64_t)(uintptr_t)stub;
+    *p++=0xff; *p++=0x25; memset(p,0,4); p+=4;              /* jmp [rip]: back */
+    memcpy(p,&back,8);
+    unsigned char *site=image+0x6012de;
+    site[0]=0xff; site[1]=0x25; memset(site+2,0,4);         /* jmp [rip]: the stub */
+    memcpy(site+6,&to,8);
+    site[14]=0x90; site[15]=0x90;
+    puts("Wind: each online room gets its own wind (GOLF_ROOM_WIND=0 for one wind a day)");
+    return 1;
+}
+
 /* Everybody's Golf 1.17: the collaboration outfits of Japanese tie-ins (Level-5 20th anniversary,
  * Final Fantasy 30th anniversary, Atelier Lydie & Suelle, Famitsu) are in the installed game but
  * no add-on grants them: they came through events, campaign codes and shop windows that are gone.

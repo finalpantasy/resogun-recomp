@@ -2,6 +2,7 @@
 #include "launcher.h"
 #include "prepare.h"
 #include "invite_code.h"
+#include "log_lines.h"
 #include <SDL3/SDL.h>
 #include <errno.h>
 #include <limits.h>
@@ -15,6 +16,7 @@
 #include <shobjidl.h>
 #include <direct.h>
 #else
+#include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -24,6 +26,13 @@
 #define TITLE "Everybody's Golf"
 #define PATH_CHARS GOLF_PATH
 #define SEP "/"
+#ifdef _WIN32
+#define LOG_NOT_INHERITED "N"
+#define NO_LOG "NUL"
+#else
+#define LOG_NOT_INHERITED ""
+#define NO_LOG "/dev/null"
+#endif
 #ifndef GOLF_LAUNCHER_VERSION
 #define GOLF_LAUNCHER_VERSION "development"
 #endif
@@ -34,7 +43,8 @@ static char exe_dir[PATH_CHARS], data_dir[PATH_CHARS], save[PATH_CHARS], log_pat
 static char game[PATH_CHARS], dlc[PATH_CHARS], boot[PATH_CHARS], profile[PATH_CHARS], isa[PATH_CHARS];
 static char absolute_boot[PATH_CHARS], explicit_profile[PATH_CHARS], explicit_isa[PATH_CHARS];
 static char *runtime_args[128];
-static int unattended, show_dialog;
+static int unattended, show_dialog, watched_child;
+static GolfLog game_log;
 
 static int complain(const char *message) {
     fprintf(stderr, "ERROR: %s\n", message);
@@ -175,8 +185,43 @@ static int pick_folder(char out[PATH_CHARS]) {
  * child of this process and waits for it. Whatever ends the game with an exit code other than 0 (a
  * fault the runtime reports, an error exit, or an end no handler sees: a fast fail, abort(), a
  * driver ending the process) is added to the log, the log is kept as log/crash-<time>.log and the
- * player is told where it is. The next start no longer overwrites the only record of a crash, and
- * every crash keeps its own copy (none is ever deleted here: the player may delete them). */
+ * player is told where it is. Every crash keeps its own copy (none is ever deleted here: the player
+ * may delete them).
+ *
+ * The watcher also writes the log: the game prints into a pipe, and each line gets the time it came
+ * in (log_lines.h). A game that restarts itself keeps the pipe, so both runs are in one log. */
+
+/* settings.ini logging (RESOGUN_LOGGING, --logging), on unless 0: whether a log stays when the game
+ * ended as it should. A crash always leaves its log. Read as the game reads its settings: the
+ * save's file, or the default one while there is none. */
+static int logging_on(void) {
+    char value[16] = "", line[1024];
+    const char *set = getenv("RESOGUN_LOGGING"), *config = getenv("RESOGUN_CONFIG"), *fallback = getenv("RESOGUN_CONFIG_DEFAULT");
+    FILE *file = config ? fopen(config, "r") : NULL;
+    if (!file && fallback) file = fopen(fallback, "r");
+    while (file && fgets(line, sizeof line, file))
+        if (!strncmp(line, "logging=", 8)) snprintf(value, sizeof value, "%.15s", line + 8);
+    if (file) fclose(file);
+    if (set && *set) snprintf(value, sizeof value, "%.15s", set);
+    value[strcspn(value, " \t\r\n")] = 0;
+    for (char *c = value; *c; ++c) if (*c >= 'A' && *c <= 'Z') *c += 'a' - 'A';
+    return strcmp(value, "0") && strcmp(value, "false") && strcmp(value, "no") && strcmp(value, "off");
+}
+
+/* The logs of the last starts stay beside the new one: everybodys-golf.1.log is the newest of them.
+ * One that cannot be moved (another copy of the game writes it) is continued. */
+static void keep_last_logs(const char *log_dir) {
+    char from[PATH_CHARS + 32], to[PATH_CHARS + 32];
+    if (!exists(log_path)) return;
+    for (int n = 4; n > 0; --n) {
+        snprintf(to, sizeof to, "%s" SEP "everybodys-golf.%d.log", log_dir, n);
+        if (n > 1) snprintf(from, sizeof from, "%s" SEP "everybodys-golf.%d.log", log_dir, n - 1);
+        else snprintf(from, sizeof from, "%s", log_path);
+        if (!exists(from)) continue;
+        remove(to);
+        if (rename(from, to)) return;
+    }
+}
 
 /* What an exit code means, "" when nothing is known about it. */
 static void describe_exit(unsigned long code, char *out, size_t size) {
@@ -207,9 +252,9 @@ static void describe_exit(unsigned long code, char *out, size_t size) {
     snprintf(out, size, "%s", name);
 }
 
-/* The game ended with `code`: the end goes at the bottom of the log, the log is copied to
- * log/crash-<time>.log and a message box names that file. */
-static void report_crash(const char *log_dir, unsigned long code) {
+/* The game ended with `code`: the end goes at the bottom of the log, the log is kept as
+ * log/crash-<time>.log (a copy, or the log itself with logging off) and a message box names that file. */
+static void report_crash(const char *log_dir, unsigned long code, int logging) {
     char meaning[160], stamp[32], crash[PATH_CHARS], message[3 * PATH_CHARS];
     describe_exit(code, meaning, sizeof meaning);
     time_t now = time(NULL);
@@ -220,21 +265,19 @@ static void report_crash(const char *log_dir, unsigned long code) {
     localtime_r(&now, &local);
 #endif
     strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &local);
-    make_dirs(log_dir);
-    FILE *log = fopen(log_path, "a");
-    if (log) {
-        fprintf(log, "Launcher: the game ended with exit code %lu (0x%08lx)%s%s\n", code, code, meaning[0] ? ": " : "", meaning);
-        fclose(log);
-    }
+    snprintf(message, sizeof message, "Launcher: the game ended with exit code %lu (0x%08lx)%s%s\n", code, code, meaning[0] ? ": " : "", meaning);
+    golf_log_write(&game_log, message, strlen(message));
+    fclose(game_log.file);
     snprintf(crash, sizeof crash, "%s" SEP "crash-%s.log", log_dir, stamp);
-    FILE *from = fopen(log_path, "rb"), *to = from ? fopen(crash, "wb") : NULL;
+    const int moved = !logging && !rename(log_path, crash);
+    FILE *from = moved ? NULL : fopen(log_path, "rb"), *to = from ? fopen(crash, "wb") : NULL;
     if (to) {
         char buffer[65536];
         for (size_t n; (n = fread(buffer, 1, sizeof buffer, from));) fwrite(buffer, 1, n, to);
         fclose(to);
     }
     if (from) fclose(from);
-    if (!to) snprintf(crash, sizeof crash, "%s", log_path);
+    if (!to && !moved) snprintf(crash, sizeof crash, "%s", log_path);
     snprintf(message, sizeof message,
              "The game closed unexpectedly (exit code 0x%08lx%s%s).\n\nIts log was kept as:\n%s\n\n"
              "Please attach that file when you report the problem.",
@@ -257,8 +300,18 @@ static void report_crash(const char *log_dir, unsigned long code) {
 #endif
 }
 
-/* Starts the game as a child and waits for it: 1 with its exit code in *code once it has ended,
- * 0 when this process is to run the game itself (the child, or no child could be started). */
+#ifdef _WIN32
+static DWORD WINAPI read_game_log(void *pipe) {
+    char chunk[16384];
+    DWORD got;
+    while (ReadFile(pipe, chunk, sizeof chunk, &got, NULL)) golf_log_write(&game_log, chunk, got);
+    return 0;
+}
+#endif
+
+/* Starts the game as a child, writes what it prints to game_log and waits for it: 1 with its exit
+ * code in *code once it has ended, 0 when this process is to run the game itself (the child, or no
+ * child could be started). */
 static int watch_game(unsigned long *code) {
 #ifdef _WIN32
     /* The same command line again, in a job that also takes in the process a restart starts
@@ -270,16 +323,25 @@ static int watch_game(unsigned long *code) {
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT link = {.CompletionKey = job, .CompletionPort = port};
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits) ||
         !SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &link, sizeof link)) return 0;
+    /* Room for a burst of output, so that printing never waits for the disk. */
+    HANDLE output, input;
+    SECURITY_ATTRIBUTES inherit = {.nLength = sizeof inherit, .bInheritHandle = TRUE};
+    if (!CreatePipe(&output, &input, &inherit, 1 << 20)) return 0;
+    SetHandleInformation(output, HANDLE_FLAG_INHERIT, 0);
     _putenv_s("EG_LAUNCH_WATCH_CHILD", "1");
-    STARTUPINFOW startup = {.cb = sizeof startup};
+    STARTUPINFOW startup = {.cb = sizeof startup, .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = input, .hStdError = input};
     PROCESS_INFORMATION child;
     wchar_t *line = _wcsdup(GetCommandLineW());
-    if (!line || !CreateProcessW(NULL, line, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &startup, &child)) {
-        _putenv_s("EG_LAUNCH_WATCH_CHILD", "");
-        return 0;
-    }
-    if (!AssignProcessToJobObject(job, child.hProcess)) {
+    int started = line && CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &startup, &child);
+    CloseHandle(input);
+    if (started && !AssignProcessToJobObject(job, child.hProcess)) {
         TerminateProcess(child.hProcess, 0);
+        started = 0;
+    }
+    HANDLE reader = started ? CreateThread(NULL, 0, read_game_log, output, 0, NULL) : NULL;
+    if (started && !reader) TerminateProcess(child.hProcess, 0);
+    if (!reader) {
+        CloseHandle(output);
         _putenv_s("EG_LAUNCH_WATCH_CHILD", "");
         return 0;
     }
@@ -301,18 +363,46 @@ static int watch_game(unsigned long *code) {
     DWORD exit_code = 1;
     GetExitCodeProcess(last, &exit_code);
     *code = exit_code;
+    /* The pipe ends with the last process that holds it: one the game left behind is not waited for. */
+    while (WaitForSingleObject(reader, 2000) == WAIT_TIMEOUT) CancelSynchronousIo(reader);
+    golf_log_end(&game_log);
     return 1;
 #else
     /* The child returns to run the game and ends with this process (a restart execs in place). */
+    int ends[2];
+    if (pipe(ends)) return 0;
     setenv("EG_LAUNCH_WATCH_CHILD", "1", 1);
     pid_t pid = fork();
     if (pid < 0) unsetenv("EG_LAUNCH_WATCH_CHILD");
+    if (!pid) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        fclose(game_log.file);
+        dup2(ends[1], STDOUT_FILENO);
+        dup2(ends[1], STDERR_FILENO);
+        watched_child = 1;
+    }
+    close(ends[1]);
     if (pid <= 0) {
-        if (!pid) prctl(PR_SET_PDEATHSIG, SIGTERM);
+        close(ends[0]);
         return 0;
     }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    /* Until the pipe ends, or the game has ended and the pipe is empty: a process the game left
+     * behind may still hold it. */
+    int status = 0, ended = 0;
+    for (;;) {
+        char chunk[16384];
+        struct pollfd wait = {.fd = ends[0], .events = POLLIN};
+        const int ready = poll(&wait, 1, ended ? 0 : 200);
+        if (ready > 0) {
+            const ssize_t got = read(ends[0], chunk, sizeof chunk);
+            if (got > 0) golf_log_write(&game_log, chunk, (size_t)got);
+            else if (!got || errno != EINTR) break;
+        } else if (!ready && ended) break;
+        if (!ended) ended = waitpid(pid, &status, WNOHANG) == pid;
+    }
+    while (!ended && waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    close(ends[0]);
+    golf_log_end(&game_log);
     *code = WIFSIGNALED(status) ? 128 + (unsigned long)WTERMSIG(status) : (unsigned long)WEXITSTATUS(status);
     return 1;
 #endif
@@ -398,6 +488,7 @@ static const Setting settings[] = {
     {"--low-graphics", "LOW_GRAPHICS", 0},
     {"--low-handles", "LOW_HANDLES", 0},
     {"--log-missing", "LOG_MISSING", 0},
+    {"--logging", "LOGGING", 0},
     {"--manual-interp", "MANUAL_INTERP", 0},
     {"--monitor", "MONITOR", 0},
     {"--ngs2-mix", "NGS2_MIX", 0},
@@ -469,6 +560,7 @@ static const Setting settings[] = {
     {"--verbose", "VERBOSE", 0},
     {"--verify-prepared", "VERIFY_PREPARED", 0},
     {"--vgpr-array", "VGPR_ARRAY", 0},
+    {"--vgpr-array-reduce", "VGPR_ARRAY_REDUCE", 0},
     {"--vk-markers", "VK_MARKERS", 0},
     {"--vk-record-thread", "VK_RECORD_THREAD", 0},
     {"--vk-validation-sync", "VK_VALIDATION_SYNC", 0},
@@ -1019,16 +1111,24 @@ static int setup_paths(const Options *o, int have_console) {
         if (!join_path(log_dir, data_dir, "log") ||
             !join_path(log_path, log_dir, "everybodys-golf.log")) return complain("Log path is too long");
         if (!make_dirs(log_dir)) return complain("Cannot create the log directory");
+        if (watched_child) return LAUNCH_RUN; /* prints into the watcher's pipe */
         const char *watch = getenv("RESOGUN_CRASH_WATCH");
+        const int logging = logging_on(), watched = !o->boot && !o->prepare_only && (!watch || strcmp(watch, "0")) &&
+                                                    !getenv("EG_LAUNCH_WATCH_CHILD");
         unsigned long code = 0;
-        if (unattended && !have_console && !o->boot && !o->prepare_only && !getenv("EG_LAUNCH_WATCH_CHILD") &&
-            (!watch || strcmp(watch, "0")) && watch_game(&code)) {
-            if (!quiet_exit(code)) report_crash(log_dir, code);
+        keep_last_logs(log_dir);
+        game_log.file = fopen(log_path, "a" LOG_NOT_INHERITED);
+        if (!game_log.file) return complain("Cannot open the runtime log");
+        if (watched && watch_game(&code)) {
+            if (!quiet_exit(code)) report_crash(log_dir, code, logging);
+            else if (!fclose(game_log.file) && !logging) remove(log_path);
             exit((int)code);
         }
-        FILE *log = fopen(log_path, "w");
-        if (!log || fclose(log)) return complain("Cannot open the runtime log");
-        if (!freopen(log_path, "a", stdout) || !freopen(log_path, "a", stderr)) return complain("Cannot redirect the runtime log");
+        if (watched_child) return LAUNCH_RUN;
+        /* No watcher: the game writes the log itself, without times. */
+        fclose(game_log.file);
+        const char *target = logging || (!watch || strcmp(watch, "0")) ? log_path : NO_LOG;
+        if (!freopen(target, "a", stdout) || !freopen(target, "a", stderr)) return complain("Cannot redirect the runtime log");
         setvbuf(stdout, NULL, _IONBF, 0);
         setvbuf(stderr, NULL, _IONBF, 0);
     }
@@ -1056,6 +1156,12 @@ static int shortcut(const char *destination);
 static int has_console(int requested) {
 #ifdef _WIN32
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (getenv("EG_LAUNCH_WATCH_CHILD") && GetFileType(out) == FILE_TYPE_PIPE) {
+        setvbuf(stdout, NULL, _IONBF, 0);
+        setvbuf(stderr, NULL, _IONBF, 0);
+        unattended = watched_child = 1;
+        return requested;
+    }
     unattended = (!out || out == INVALID_HANDLE_VALUE) && !GetConsoleWindow();
     if (unattended && (requested ? AllocConsole() : AttachConsole(ATTACH_PARENT_PROCESS))) {
         if (freopen("CONOUT$", "w", stdout) && freopen("CONOUT$", "w", stderr)) {
@@ -1066,6 +1172,8 @@ static int has_console(int requested) {
     }
 #else
     unattended = !isatty(STDOUT_FILENO) && !isatty(STDERR_FILENO);
+    struct stat out;
+    watched_child = getenv("EG_LAUNCH_WATCH_CHILD") && !fstat(STDOUT_FILENO, &out) && S_ISFIFO(out.st_mode); /* after a restart */
 #endif
     return requested;
 }

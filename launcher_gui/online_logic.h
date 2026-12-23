@@ -51,6 +51,16 @@ inline bool ParsePublicLine(std::string line, PublicGame& out) {
 }
 
 // How a public game shows in the found-games list.
+// What Copy puts on the clipboard for a friend: the invite code and, when the host is on a VPN such as
+// Tailscale, that network's code for the case that the first one does not connect.
+inline std::string InviteText(const std::string& code, const std::string& vpn_code, const std::string& vpn_name) {
+    std::string text = "Join my Everybody's Golf game: in the launcher's Online tab, paste " + code +
+                       " into Join, press Play, then pick Online > Open Course.";
+    if (!vpn_code.empty() && vpn_code != code)
+        text += " If it does not connect and we are both on " + vpn_name + ", paste " + vpn_code + " instead.";
+    return text;
+}
+
 inline std::string PublicLabel(const PublicGame& g) {
     std::string label = "[public] " + g.name;
     std::string about;

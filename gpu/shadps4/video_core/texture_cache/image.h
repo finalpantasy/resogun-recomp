@@ -35,6 +35,7 @@ enum ImageFlagBits : u32 {
     Registered = 1 << 6,  ///< True when the image is registered
     Picked = 1 << 7,      ///< Temporary flag to mark the image as picked
     Aliased = 1 << 8,     ///< resogun: another image has the same guest address (alias_states)
+    RampSibling = 1 << 9, ///< resogun: a 1D and a 2D image of the same row (TextureCache::FindImage)
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 

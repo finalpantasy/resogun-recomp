@@ -71,7 +71,8 @@ static void nap(long ms) { struct timespec t = {0, ms * 1000000L}; nanosleep(&t,
 static void *helper_run(void *arg) {
     (void)arg;
     for (int i = 0; i < 4000 && !__atomic_load_n(&helper_go, __ATOMIC_ACQUIRE); ++i) nap(1);
-    if (helper == 1) helper_result = kernel_mprotect(helper_at, 2 * PAGE, 1);
+    /* No access: a protect that only took write access away would leave the host pages (and the GPU) alone. */
+    if (helper == 1) helper_result = kernel_mprotect(helper_at, 2 * PAGE, 0);
     else helper_result = direct_map(&helper_out, 2 * PAGE, 3, 0, helper_phys, 0);
     helper_logged = hook_logged;
     __atomic_store_n(&helper_done, 1, __ATOMIC_RELEASE);

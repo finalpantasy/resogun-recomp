@@ -66,7 +66,8 @@ static uint64_t pool_size_bytes(void) {
 #define MAP_NO_OVERWRITE 0x80
 enum { KIND_RESERVED=1, KIND_DIRECT, KIND_FLEXIBLE };
 typedef struct { uint64_t start, size; int type, used; } Block;
-typedef struct { uintptr_t start, end; int kind, prot, type; uint64_t phys; } Vma;
+/* lax: the guest took write access away but the host pages kept it (protect_locked). */
+typedef struct { uintptr_t start, end; int kind, prot, type; uint64_t phys; int lax; } Vma;
 
 /* Region table lock. Lookups (GPU per-draw queries, VirtualQuery, GPU page
  * protection) share it; map/unmap/protect take it exclusively. Both nest: code
@@ -120,7 +121,7 @@ typedef struct { int kind; uintptr_t address; uint64_t size; } PendingHook;
  * notification per piece (64 fixed slots overflowed). Owned by the region-table write lock;
  * flushing copies one value before releasing it, never retaining array pointers. */
 static PendingHook *pending; static size_t pending_count, pending_capacity;
-static size_t allocations, maps, flexible_maps, protects, queries, fixed_replaced;
+static size_t allocations, maps, flexible_maps, protects, protects_kept, queries, fixed_replaced;
 static uint64_t live_bytes, flexible_bytes;
 
 static int valid_alignment(uint64_t a) { return a >= PAGE && a <= POOL_SIZE && !(a & (a-1)); }
@@ -141,6 +142,8 @@ static int host_prot(int prot) {
     /* GPU read/write bits (0x10/0x20) need host access for the future GPU backend. */
     return ((prot & 0x11) ? PROT_READ : 0) | ((prot & 0x22) ? PROT_WRITE|PROT_READ : 0) | ((prot & 4) ? PROT_EXEC|PROT_READ : 0);
 }
+/* What the host pages of a mapping allow (GPU page watches aside). */
+static int enforced_prot(const Vma *v) { return host_prot(v->prot) | (v->lax ? PROT_WRITE|PROT_READ : 0); }
 #ifdef _WIN32
 /* ---- host mappings (Windows) ----
  * [USER_MIN,USER_MAX), less its foreign parts, is covered by regions, each one placeholder or one view of the
@@ -709,7 +712,7 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t 
             if (vmas[i].kind!=KIND_RESERVED) ++fixed_replaced;
     void *mapped=(void *)address;
     drop_range(address,address+size);
-    if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys})) return NO_MEMORY;
+    if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys,0})) return NO_MEMORY;
     if (kind==KIND_FLEXIBLE) flexible_bytes+=size;
     if (kind!=KIND_RESERVED) queue_hook(HOOK_MAP,address,size);
     *inout=mapped;
@@ -1087,12 +1090,30 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
         }
         return result;
     }
-    if (host_protect(start,end-start,host_prot(prot))) return INVALID;
+    /* A protect that only takes write access away (or gives back what the host pages still
+     * allow) leaves the host pages as they are: the guest's protection is recorded, a write is
+     * not caught. Everybody's Golf makes its 64 GiB graphics range read-only and writable again at
+     * each hole start, with every other core spinning (LockCpu) so that nothing writes meanwhile;
+     * changing about a gigabyte of host pages took 25-85 ms a call and froze the game 150 ms.
+     * RESOGUN_STRICT_PROTECT=1 applies every protect to the host pages. */
+    static int strict=-1;
+    if (strict<0) strict=getenv("RESOGUN_STRICT_PROTECT") && getenv("RESOGUN_STRICT_PROTECT")[0]=='1';
+    const int want=host_prot(prot);
+    int keep=!strict;
+    for (size_t j=vma_index(start); keep && j<vma_count && vmas[j].start<end; ++j) {
+        const int had=enforced_prot(&vmas[j]);
+        keep=want==had || want==(had & ~PROT_WRITE);
+    }
+    if (!keep && host_protect(start,end-start,want)) return INVALID;
     int error; size_t i=carve(start,end,&error);
     if (error) return NO_MEMORY;
-    for (; i<vma_count && vmas[i].start<end; ++i) { vmas[i].prot=prot; if (type>=0) vmas[i].type=type; }
-    queue_hook(HOOK_INVALIDATE,start,end-start);
+    for (; i<vma_count && vmas[i].start<end; ++i) {
+        vmas[i].lax=keep && (enforced_prot(&vmas[i]) & PROT_WRITE) && !(want & PROT_WRITE);
+        vmas[i].prot=prot; if (type>=0) vmas[i].type=type;
+    }
     ++protects;
+    if (keep) { ++protects_kept; return 0; }
+    queue_hook(HOOK_INVALIDATE,start,end-start);
     return 0;
 }
 static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot) {
@@ -1477,7 +1498,7 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
         if (vmas[i].kind==KIND_RESERVED) continue;
         uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
         uintptr_t b=vmas[i].end<address+size ? vmas[i].end : address+size;
-        int guest=host_prot(vmas[i].prot);
+        int guest=enforced_prot(&vmas[i]);
         int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);
         host_protect(a,b-a,guest & want);
     }
@@ -1495,8 +1516,8 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
 void runtime_memory_report(void) {
     printf("Runtime: direct memory allocations=%zu, maps=%zu, live=%" PRIu64 ", budget=%" PRIu64 "\n",
            allocations, maps, live_bytes, POOL_SIZE);
-    printf("Runtime: flexible maps=%zu, in use=%" PRIu64 ", protects=%zu, queries=%zu, regions=%zu\n",
-           flexible_maps, flexible_bytes, protects, queries, vma_count);
+    printf("Runtime: flexible maps=%zu, in use=%" PRIu64 ", protects=%zu (%zu left the host pages as they were), queries=%zu, regions=%zu\n",
+           flexible_maps, flexible_bytes, protects, protects_kept, queries, vma_count);
     printf("Runtime: fixed maps over mapped memory=%zu, file maps=%" PRIu64 " (%" PRIu64 " bytes)\n",
            fixed_replaced, file_maps, file_map_bytes);
 }

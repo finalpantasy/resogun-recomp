@@ -25,7 +25,8 @@ void LowerPhisToRegsPass(IR::Program& program);
 void DeadCodeEliminationPass(IR::Program& program);
 /// resogun: exact integers from interpolated float varyings on GPUs without manual interpolation.
 void InterpolatedIntegerPass(IR::Program& program);
-void ConstantPropagationPass(IR::BlockList& program);
+/// resogun: with `keep_rounding`, a value packed to a smaller format and unpacked again stays rounded.
+void ConstantPropagationPass(IR::BlockList& program, bool keep_rounding = false);
 void FlattenExtendedUserdataPass(IR::Program& program);
 void ReadLaneEliminationPass(IR::Program& program);
 /// resogun: marks implicit-LOD samples in divergent control flow (fragment stage).
@@ -38,6 +39,9 @@ void LowerBufferFormatToRaw(IR::Program& program);
 void LowerUserClipPlanes(IR::Program& program, const RuntimeInfo& runtime_info);
 void LowerFp64ToFp32(IR::Program& program);
 void VgprArrayPass(IR::Program& program, u32 num_allocated_vgprs);
+void VgprArrayDeadWritePass(IR::Program& program);
+bool VgprArrayToRegistersPass(IR::Program& program); // whether it replaced the array
+u32 VgprArrayReduction(); // RESOGUN_VGPR_ARRAY_REDUCE: 0 = off, 1 = no unread writes, 2 = registers where few enough (default)
 u32 VgprArrayMode(); // 3 = long chains, write-through (default), 0 = long chains, loads (=loads), 1 = never (=0), 2 = always (=all)
 void RingAccessElimination(const IR::Program& program, const RuntimeInfo& runtime_info);
 void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info);

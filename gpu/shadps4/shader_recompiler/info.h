@@ -232,10 +232,39 @@ struct Info : InfoPersistent {
         }
     }
 
+    /// resogun: this stage's first numbers, when `next` holds those the stages before it left.
+    Backend::Bindings StageStart(Backend::Bindings next) const {
+        if (!Backend::SplitStageSets() || sw_stage == SwStage::Fragment ||
+            sw_stage == SwStage::Compute) {
+            return next;
+        }
+        if (!next.from_end) {
+            next = {.unified = 0, .buffer = NUM_BUFFERS, .user_data = NUM_USER_DATA_REGS,
+                    .from_end = 1};
+        }
+        ASSERT_MSG(next.buffer >= buffers.size() && next.user_data >= ud_mask.NumRegs(),
+                   "Too many buffers or user data registers");
+        next.buffer -= u32(buffers.size());
+        next.user_data -= ud_mask.NumRegs();
+        return next;
+    }
+
+    /// resogun: what the next stage gets: `used` is `start` after this stage took its numbers.
+    static Backend::Bindings StageEnd(const Backend::Bindings& start, Backend::Bindings used) {
+        if (start.from_end) {
+            used.buffer = start.buffer;
+            used.user_data = start.user_data;
+        }
+        return used;
+    }
+
     void AddBindings(Backend::Bindings& bnd) const {
-        bnd.buffer += buffers.size();
-        bnd.unified += buffers.size() + images.size() + samplers.size();
-        bnd.user_data += ud_mask.NumRegs();
+        const auto start = StageStart(bnd);
+        auto used = start;
+        used.buffer += buffers.size();
+        used.unified += buffers.size() + images.size() + samplers.size();
+        used.user_data += ud_mask.NumRegs();
+        bnd = StageEnd(start, used);
     }
 
     void RefreshFlatBuf() {

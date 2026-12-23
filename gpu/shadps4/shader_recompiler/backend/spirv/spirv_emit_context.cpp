@@ -463,7 +463,14 @@ void EmitContext::DefineBufferProperties() {
                                    push_data_block, ConstU32(half), ConstU32(comp))};
         const Id value{OpLoad(U32[1], ptr)};
 
-        const Id buf_offset{OpBitFieldUExtract(U32[1], value, ConstU32(offset), ConstU32(8U))};
+        Id buf_offset{OpBitFieldUExtract(U32[1], value, ConstU32(offset), ConstU32(8U))};
+        if (desc.known_stride != 0) {
+            // resogun: bit 0 is the flag; the offset itself is a whole number of dwords.
+            buffer.one_element =
+                OpINotEqual(U1[1], OpBitwiseAnd(U32[1], buf_offset, ConstU32(1U)), u32_zero_value);
+            Name(buffer.one_element, fmt::format("buf{}_one_element", binding));
+            buf_offset = OpBitwiseAnd(U32[1], buf_offset, ConstU32(0xfcU));
+        }
         Name(buf_offset, fmt::format("buf{}_off", binding));
         buffer.Offset(PointerSize::B8) = buf_offset;
 
@@ -1183,7 +1190,7 @@ spv::ImageFormat GetFormat(const AmdGpu::Image& image) {
 Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
     const auto image = desc.GetSharp(ctx.info);
     const auto format = desc.is_atomic ? GetFormat(image) : spv::ImageFormat::Unknown;
-    const auto type = image.GetViewType(desc.is_array);
+    const auto type = desc.ViewType(image);
     const u32 sampled = desc.is_written ? 2 : 1;
     if (desc.IsCubeSampled(image)) {
         // resogun: see ImageResource::IsCubeSampled.
@@ -1237,7 +1244,7 @@ void EmitContext::DefineImagesAndSamplers() {
             .id = id,
             .sampled_type = is_storage ? sampled_type : TypeSampledImage(image_type),
             .image_type = image_type,
-            .view_type = sharp.GetViewType(image_desc.is_array),
+            .view_type = image_desc.ViewType(sharp),
             .is_integer = is_integer,
             .is_storage = is_storage,
             .mip_fallback_mode = mip_fallback_mode,

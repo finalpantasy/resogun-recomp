@@ -55,6 +55,12 @@ int resogun_title_back_exits(void);
 /* settings.ini miss_shot_flash (RESOGUN_MISS_SHOT_FLASH, default off): 1 draws the inverted
  * full-screen flash the game shows on a missed swing. Any thread. */
 int resogun_miss_shot_flash(void);
+/* settings.ini shader_pop_in (RESOGUN_SHADER_POP_IN, default off): 1 draws objects whose pipeline
+ * is still building a few frames late instead of pausing the game for it. Any thread. */
+int resogun_shader_pop_in(void);
+/* settings.ini prepare_shaders (RESOGUN_PREPARE_SHADERS, default on): 1 builds the game's shaders
+ * once, before the first start. Any thread. */
+int resogun_prepare_shaders(void);
 /* Ends the game as closing its window does (any thread). */
 void resogun_gpu_request_quit(void);
 /* 1 when settings.ini render_resolution (RESOGUN_RENDER_RESOLUTION) is 4k: the game runs in PS4

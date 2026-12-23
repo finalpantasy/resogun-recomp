@@ -58,6 +58,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.vsync = Truthy(value);
     } else if (key == "tearing") {
         v.tearing = Truthy(value);
+    } else if (key == "low_latency") {
+        v.low_latency = Truthy(value);
     } else if (key == "monitor") {
         v.monitor = ResogunGraphics::ParseMonitor(value);
     } else if (key == "output_resolution" || key == "window") { // window: its name before Resogun
@@ -116,6 +118,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.texture_dump = value;
     } else if (key == "miss_shot_flash") {
         v.miss_shot_flash = ResogunMissFlash::ParseMissShotFlash(value);
+    } else if (key == "shader_pop_in") {
+        v.shader_pop_in = Truthy(value);
+    } else if (key == "prepare_shaders") {
+        v.prepare_shaders = Truthy(value);
+    } else if (key == "logging") {
+        // The launcher's, read before the game starts (src/launcher.c logging_on).
     } else if (key == "title_back_exits") {
         v.title_back_exits = Truthy(value);
     } else if (key == "sharpening") {
@@ -173,6 +181,7 @@ std::vector<std::pair<std::string, std::string>> DisplayKeys() {
         {"output_resolution", std::to_string(v.window_width.load()) + "x" + std::to_string(v.window_height.load())},
         {"vsync", v.vsync ? "1" : "0"},
         {"tearing", v.tearing ? "1" : "0"},
+        {"low_latency", v.low_latency ? "1" : "0"},
         {"frame_rate", std::to_string(v.frame_rate.load())},
         {"render_resolution", std::string(RenderResolutionKeys[std::clamp(g.render_resolution, 0, RenderResolutionCount - 1)])},
         {"sharpening", v.sharpening ? "1" : "0"},
@@ -295,7 +304,7 @@ void Load() {
     }
     const std::pair<const char*, const char*> env_keys[] = {
         {"RESOGUN_DISPLAY_MODE", "display_mode"}, {"RESOGUN_VSYNC", "vsync"},
-        {"RESOGUN_TEARING", "tearing"},
+        {"RESOGUN_TEARING", "tearing"},           {"RESOGUN_EARLY_PRESENT", "low_latency"},
         {"RESOGUN_MONITOR", "monitor"},           {"RESOGUN_WINDOW", "output_resolution"},
         {"RESOGUN_OUTPUT_RESOLUTION", "output_resolution"},
         {"RESOGUN_ASPECT_RATIO", "aspect_ratio"},
@@ -303,6 +312,8 @@ void Load() {
         {"RESOGUN_SKIP_INTRO", "skip_intro"},     {"RESOGUN_FRAME_RATE", "frame_rate"},
         {"RESOGUN_TITLE_BACK_EXITS", "title_back_exits"},
         {"RESOGUN_MISS_SHOT_FLASH", "miss_shot_flash"},
+        {"RESOGUN_SHADER_POP_IN", "shader_pop_in"},
+        {"RESOGUN_PREPARE_SHADERS", "prepare_shaders"},
         {"RESOGUN_FRAME_RATE_PRIORITY", "frame_rate_priority"},
         {"RESOGUN_COLLAB_ITEMS", "collab_items"}, {"RESOGUN_LANGUAGE", "language"},
         {"RESOGUN_RENDER_HEIGHT", "render_height"},
@@ -406,6 +417,14 @@ float TextureLodBias() {
 
 extern "C" int resogun_miss_shot_flash(void) {
     return ResogunSettings::Get().miss_shot_flash.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+extern "C" int resogun_shader_pop_in(void) {
+    return ResogunSettings::Get().shader_pop_in.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+extern "C" int resogun_prepare_shaders(void) {
+    return ResogunSettings::Get().prepare_shaders.load(std::memory_order_relaxed) ? 1 : 0;
 }
 
 extern "C" int resogun_title_back_exits(void) {

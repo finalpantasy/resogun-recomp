@@ -54,7 +54,18 @@ struct ImageSpecialization {
     // FIXME any pipeline cache changes needed?
     u32 num_bindings = 0;
 
-    bool operator==(const ImageSpecialization&) const = default;
+    // resogun: is_srgb is left out. No shader code reads it (an sRGB texture is decoded by its
+    // view format), so permutations that differ only there have the same SPIR-V. Compared, every
+    // mix of sRGB and linear textures bound to a shader made a permutation of its own:
+    // Everybody's Golf compiled 220-450 a session, about 130 on the GPU thread as hole 1 starts
+    // (680 ms), and saved up to 333 of one program, past the 64 the store loads. Still set and
+    // saved, so saved permutations and the pipeline keys that name them stay as they are.
+    bool operator==(const ImageSpecialization& other) const {
+        return type == other.type && is_integer == other.is_integer &&
+               is_storage == other.is_storage && is_cube == other.is_cube &&
+               dst_select == other.dst_select && num_conversion == other.num_conversion &&
+               num_bindings == other.num_bindings;
+    }
 };
 
 struct FMaskSpecialization {
@@ -96,7 +107,7 @@ struct StageSpecialization {
     StageSpecialization() = default;
     StageSpecialization(const Info& info_, RuntimeInfo runtime_info_, const Profile& profile_,
                         Backend::Bindings start_)
-        : info{&info_}, runtime_info{runtime_info_}, start{start_} {
+        : info{&info_}, runtime_info{runtime_info_}, start{info_.StageStart(start_)} {
         fetch_shader_data = Gcn::ParseFetchShader(info_);
         if (info_.sw_stage == SwStage::Vertex && fetch_shader_data) {
             // Specialize shader on VS input number types to follow spec.
@@ -120,7 +131,7 @@ struct StageSpecialization {
                      [](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
                          AmdGpu::g_numfmt_context = {"V#", reinterpret_cast<const u32*>(&sharp),
                                                      4};
-                         spec.stride = sharp.GetStride();
+                         spec.stride = desc.ElementStride(sharp);
                          spec.is_formatted = desc.is_formatted;
                          spec.swizzle_enable = sharp.swizzle_enable;
                          if (spec.is_formatted) {
@@ -138,7 +149,7 @@ struct StageSpecialization {
                      [&](auto& spec, const auto& desc, AmdGpu::Image sharp) {
                          AmdGpu::g_numfmt_context = {"T#", reinterpret_cast<const u32*>(&sharp),
                                                      8};
-                         spec.type = sharp.GetViewType(desc.is_array);
+                         spec.type = desc.ViewType(sharp);
                          spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
                          spec.is_storage = desc.is_written;
                          spec.is_cube = sharp.IsCube();

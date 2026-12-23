@@ -46,19 +46,13 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
         return;
     }
 
-    // resogun: with split stage sets the fragment shader's writes (bindings below split_binding,
-    // written first) go to set 0 and the other stages' to set 1.
+    // resogun: with split stage sets the fragment shader's writes (the first split_writes)
+    // go to set 0 and the other stages' to set 1.
     std::span<vk::WriteDescriptorSet> writes0{set_writes};
     std::span<vk::WriteDescriptorSet> writes1{};
     if (split_sets) {
-        const auto in_set0 = [this](const vk::WriteDescriptorSet& write) {
-            return write.dstBinding < split_binding;
-        };
-        auto mid = std::ranges::find_if_not(set_writes, in_set0);
-        if (std::any_of(mid, set_writes.end(), in_set0)) {
-            mid = std::stable_partition(set_writes.begin(), set_writes.end(), in_set0);
-        }
-        const size_t count0 = static_cast<size_t>(mid - set_writes.begin());
+        const size_t count0 = split_writes;
+        ASSERT(count0 <= set_writes.size());
         writes0 = std::span{set_writes}.first(count0);
         writes1 = std::span{set_writes}.subspan(count0);
     }

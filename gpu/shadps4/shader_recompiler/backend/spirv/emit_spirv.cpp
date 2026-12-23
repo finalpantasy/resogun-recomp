@@ -656,13 +656,16 @@ void PatchPhiNodes(const IR::Program& program, EmitContext& ctx) {
 
 std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
                            const IR::Program& program, Bindings& binding) {
-    EmitContext ctx{profile, runtime_info, program.info, binding};
+    const Bindings start = program.info.StageStart(binding);
+    Bindings used = start;
+    EmitContext ctx{profile, runtime_info, program.info, used};
     const Id main{DefineMain(ctx, program)};
     DefineEntryPoint(program.info, ctx, main);
     SetupCapabilities(program.info, profile, runtime_info, ctx);
     SetupFloatMode(ctx, profile, runtime_info, main);
     PatchPhiNodes(program, ctx);
-    binding.user_data += program.info.ud_mask.NumRegs();
+    used.user_data += program.info.ud_mask.NumRegs();
+    binding = Info::StageEnd(start, used);
     return ctx.Assemble();
 }
 

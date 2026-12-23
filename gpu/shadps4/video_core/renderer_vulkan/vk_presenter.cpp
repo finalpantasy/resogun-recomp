@@ -396,6 +396,16 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         PresentLoadingFrame();
     }
 
+    // resogun: shaders the game will need, built before it starts (vk_shader_prepare.cpp).
+    const auto prepare_shaders = [&] {
+        rasterizer->GetPipelineCache().PrepareShaders([&](float done, double seconds_left) {
+            ResogunOverlay::SetPreparing(true, done, seconds_left);
+            PresentLoadingFrame();
+            return !ResogunOverlay::PreparingStopAsked();
+        });
+        ResogunOverlay::SetPreparing(false, 0, 0);
+    };
+
     const bool binary_cache = EmulatorSettingsImpl::Flag("RESOGUN_PIPELINE_BINARIES", true) &&
                               EmulatorSettings.IsPipelineCacheEnabled();
     const bool capture_only = EmulatorSettingsImpl::Flag("RESOGUN_PIPELINE_BINARY_ISOLATED", false) &&
@@ -403,8 +413,19 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     if (UseOnDemandPipelines(binary_cache, instance.GetPipelineBinaryGlobalKey().keySize != 0,
                             capture_only)) {
         rasterizer->GetPipelineCache().StartOnDemand();
+        prepare_shaders(); // its translations go to the store that is open now
+        // resogun: on demand, each saved pipeline was restored at its first draw, and the draw
+        // waited: 30 restores at 5-10 ms each held one frame for 150-200 ms the first time a
+        // scene used them (the shot bar, the putt). Restore them on the warm-up threads while
+        // the game runs instead; a draw that comes first still builds its own. Stored binaries
+        // only: compiling the thousands of saved keys without one made frames of 1-2 s
+        // (RESOGUN_PRELOAD_PIPELINES=0 turns it off).
+        if (EmulatorSettingsImpl::Flag("RESOGUN_PRELOAD_PIPELINES", true)) {
+            rasterizer->GetPipelineCache().StartBackgroundWarmUp(true);
+        }
         return;
     }
+    prepare_shaders();
 
     // resogun: by default the cached pipelines load while the game runs (a corner note shows the
     // progress). Otherwise rebuilding them takes up to minutes before the first game frame:

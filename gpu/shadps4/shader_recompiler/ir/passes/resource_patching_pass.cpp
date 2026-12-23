@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/breadth_first_search.h"
@@ -550,7 +551,7 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
 }
 
 IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const Info& info,
-                               const AmdGpu::Buffer& buffer, u32 stride) {
+                               const AmdGpu::Buffer& buffer, u32 stride, bool one_element) {
     const auto inst_info = inst.Flags<IR::BufferInstInfo>();
     const u32 inst_offset = inst_info.inst_offset.Value();
     const auto is_inst_typed = inst_info.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
@@ -568,7 +569,10 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
         const u32 total_offset = soffset.U32() + inst_offset;
         if ((total_offset & mask) == 0) {
             // buffer_offset = index * (const_stride >> shift) + (offset >> shift)
-            const IR::U32 index = IR::GetBufferIndexArg(&inst);
+            IR::U32 index = IR::GetBufferIndexArg(&inst);
+            if (one_element) {
+                index = ir.BufferElement(inst.Arg(0), index);
+            }
             return ir.IAdd(ir.IMul(index, ir.Imm32(stride >> shift)),
                            ir.Imm32(total_offset >> shift));
         }
@@ -585,6 +589,9 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
                    "Thread ID buffer addressing is not supported outside of compute.");
         const IR::U32 thread_id{ir.LaneId()};
         index = ir.IAdd(index, thread_id);
+    }
+    if (one_element && inst_info.index_enable) {
+        index = ir.BufferElement(inst.Arg(0), index);
     }
     // offset = (inst_offen ? vgpr_offset : 0) + inst_offset
     IR::U32 offset = ir.Imm32(inst_offset);
@@ -636,8 +643,16 @@ void PatchBufferArgs(IR::Inst& inst, Info& info) {
     }
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
+    u32 stride = buffer_res.ElementStride(buffer);
+    // resogun: a draw that binds one element then runs the same shader (BufferElement).
+    const bool one_element = buffer_res.known_stride != 0 && stride == buffer_res.known_stride &&
+                             !buffer.swizzle_enable && !buffer.add_tid_enable;
+    if (stride == 0 && buffer.base_address == 0 && buffer.num_records == 0 &&
+        buffer_res.is_formatted) { // others could not be told from a bound one with stride 0
+        stride = KnownStride(info.pgm_hash, handle.U32()); // resogun: see SetKnownStrides
+    }
     inst.SetArg(IR::LoadBufferArgs::Address,
-                CalculateBufferAddress(ir, inst, info, buffer, buffer.stride));
+                CalculateBufferAddress(ir, inst, info, buffer, stride, one_element));
 }
 
 IR::Value FixCubeCoords(IR::IREmitter& ir, const AmdGpu::Image& image, const IR::Value& x,
@@ -700,7 +715,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     const auto inst_info = inst.Flags<IR::TextureInstInfo>();
-    const auto view_type = image.GetViewType(image_res.is_array);
+    const auto view_type = image_res.ViewType(image);
 
     IR::Inst* body1 = inst.Arg(2).Inst();
     IR::Inst* body2 = inst.Arg(3).Inst();
@@ -923,7 +938,7 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
 
     IR::IREmitter ir{*inst.GetParent(), IR::Block::InstructionList::s_iterator_to(inst)};
     auto inst_info = inst.Flags<IR::TextureInstInfo>();
-    const auto view_type = image.GetViewType(image_res.is_array);
+    const auto view_type = image_res.ViewType(image);
 
     // Now that we know the image type, adjust texture coordinate vector.
     IR::Inst* body = inst.Arg(1).Inst();
@@ -1021,6 +1036,17 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
             PatchBufferSharp(usage, info, descriptors, profile);
         } else if (IsImageInstruction(inst)) {
             PatchImageSharp(usage, info, descriptors, profile);
+        }
+    }
+
+    // resogun: buffers whose element size is known take "one element per draw" from the push data.
+    if (profile.needs_buffer_offsets &&
+        (info.sw_stage == SwStage::Vertex || info.sw_stage == SwStage::Fragment)) {
+        for (size_t i = 0; i < info.buffers.size(); ++i) {
+            auto& buffer = info.buffers[i];
+            if (!buffer.IsSpecial() && !buffer.is_formatted && !buffer.is_written) {
+                buffer.known_stride = KnownStride(info.pgm_hash, i);
+            }
         }
     }
 

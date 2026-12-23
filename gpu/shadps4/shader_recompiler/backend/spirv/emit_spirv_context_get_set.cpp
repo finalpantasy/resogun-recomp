@@ -432,6 +432,13 @@ Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     return result;
 }
 
+Id EmitBufferElement(EmitContext& ctx, u32 handle, Id index) {
+    const Id one_element = ctx.buffers[handle].one_element;
+    return Sirit::ValidId(one_element)
+               ? ctx.OpSelect(ctx.U32[1], one_element, ctx.u32_zero_value, index)
+               : index;
+}
+
 Id EmitLoadBufferU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     return EmitLoadBufferB32xN<1, PointerType::U32>(ctx, inst, handle, address);
 }

@@ -34,6 +34,14 @@ int main() {
                             "https://-x", "https://x\\y"})
         assert(!ValidRelayUrl(bad));
 
+    // Copy: one code, or the VPN's too when it is another one.
+    const std::string one = InviteText("R2M0-255Y-FPT7-WP1X", "", "");
+    assert(one == "Join my Everybody's Golf game: in the launcher's Online tab, paste R2M0-255Y-FPT7-WP1X into Join, press "
+                  "Play, then pick Online > Open Course.");
+    assert(InviteText("R2M0-255Y-FPT7-WP1X", "R2M0-255Y-FPT7-WP1X", "Tailscale") == one);
+    assert(InviteText("R2M0-255Y-FPT7-WP1X", "CS30-255Y-FPT7-WP1X", "Tailscale") ==
+           one + " If it does not connect and we are both on Tailscale, paste CS30-255Y-FPT7-WP1X instead.");
+
     assert(LobbyName("Golfer-1234") == "Golfer-1234's game");
     assert(LobbyName("ABCDEFGHIJKLMNOP").size() <= 32);
     return 0;

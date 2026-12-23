@@ -234,6 +234,20 @@ game's output goes to `log/resogun.log` in the save folder. The launcher also wa
 that ends it if the launcher is killed, on Linux by `fork` with `PR_SET_PDEATHSIG`), and when the
 game ends with an exit code other than 0 it notes the code in the log, copies the log to
 `log/crash-<date>-<time>.log` and says so in a message box. `RESOGUN_CRASH_WATCH=0` turns that off.
+The launcher writes that log: the game prints into a pipe, and each line gets the time it came in
+(`src/log_lines.h`; `launcher_gui/` does the same for the server and the relay tunnel), so new code just
+prints, and what was printed last before a crash is kept. The logs of the four starts before stay as
+`everybodys-golf.1.log` to `.4.log`. With `logging=0` in settings.ini the log is deleted when the game
+ends as it should and becomes the crash log when it does not. Lines have no time when nothing watches
+the game: `RESOGUN_CRASH_WATCH=0`, `--log FILE`, `--console`, or output sent to a console or a file.
+
+Each press of Cross (user 1) logs a `Press:` line (`src/runtime_press.c`): the time from the button to
+the display, in three parts (until the game read its pad, until it sent the picture that shows the
+press, until that picture was handed to the display), how often the game reads its pad, the pictures
+shown in the last second with the longest wait between two, the players in the online lobby (or
+`offline`), and the Low latency setting. The wait for the display's next refresh and the display's own
+delay come on top. Everybody's Golf reads its pad every 16.7 ms at the shot bar and every 33.3 ms on
+most other screens, both with 60 pictures a second.
 
 Preparing the game needs Python 3.10 or newer with its standard library only; releases bundle
 python.org's embeddable Python in `prepare/python`. The CPU rewrite also needs `iced-x86`, which only

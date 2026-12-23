@@ -15,11 +15,12 @@ MINGW*|MSYS*)
     fi
     exe=.exe python=${PYTHON:-python}
     # The Windows counterparts of the POSIX calls (src/compat_win.h).
-    compat=(src/compat_win.c -lbcrypt) net=(-lws2_32) memory=(-lonecore) cflags=() ;;
+    compat=(src/compat_win.c -lbcrypt) net=(-lws2_32) memory=(-lonecore) cflags=()
+    desktop=(-mwindows -lole32 -luuid) ;; # a program without a console, as the game is
 Linux)
     exe='' python=${PYTHON:-python3}
     # -std=c11 hides POSIX from glibc's headers.
-    compat=() net=() memory=() cflags=(-D_DEFAULT_SOURCE) ;;
+    compat=() net=() memory=() desktop=() cflags=(-D_DEFAULT_SOURCE) ;;
 *) echo 'Windows (Git Bash or an MSYS2 shell) or Linux only.' >&2; exit 1 ;;
 esac
 jobs=${GOLF_BUILD_JOBS:-8}
@@ -89,6 +90,8 @@ if [[ ${1:-} == --test ]]; then
     run_test eventflag tests/test_eventflag.c
     run_test json tests/test_json.c
     run_test invite tests/test_invite.c
+    run_test game-log tests/test_game_log.c $(pkg-config --cflags sdl3) "${desktop[@]}"
+    run_test press tests/test_press.c
     run_test ngs2 tests/test_ngs2.c -lm
     run_test wide tests/test_wide.c -lm
     run_test collab tests/test_collab.c -lz

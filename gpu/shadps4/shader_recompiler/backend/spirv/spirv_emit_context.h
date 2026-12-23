@@ -362,6 +362,7 @@ public:
         BufferType buffer_type;
         std::array<Id, u32(PointerSize::NumClass)> offsets;
         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
+        Id one_element{}; ///< resogun: bool, BufferResource::known_stride
 
         template <class Self>
         auto& Alias(this Self& self, PointerType alias) {

@@ -13,6 +13,7 @@
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/regs_primitive.h"
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -92,8 +93,29 @@ public:
     /// The active instance, or null when pipeline libraries are off.
     static GraphicsPipelineLibraries* Get() noexcept;
 
+    /// Whether an optimized pipeline is built behind each one joined from parts.
+    bool Optimizes() const;
+
     /// Drops queued optimizations and joins the optimizer threads (before pipelines go).
     void StopOptimizer();
+
+    enum class Prebuilt { Failed, Built, Already, NotStored };
+    /// Builds the fragment library a translated shader will need, before a draw asks for it. `info`
+    /// and `runtime` are the translation's, `spirv` its result. Any thread.
+    Prebuilt PrebuildFragment(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
+                              std::span<const u32> spirv, vk::PipelineCache cache);
+
+    /// The same for the vertex shader of a pipeline without a geometry shader.
+    Prebuilt PrebuildVertex(const Shader::Info& info, std::span<const u32> spirv,
+                            vk::PipelineCache cache);
+
+    /// Keeps the libraries built before play in `directory` as driver binaries and restores each at
+    /// the first draw that needs it. False when the driver has no pipeline binaries: they then stay
+    /// loaded.
+    bool UseStore(const std::filesystem::path& directory);
+    std::atomic<u64> stored_bytes{}; ///< written before play
+    /// After a complete preparation: removes what it did not need. Returns the number of files.
+    u32 CleanStore();
 
     /// Prints the part, link and optimization counts and times since the last call.
     static void Report();
@@ -157,6 +179,23 @@ public:
         }
     }
 
+    /// resogun: waits at most `limit` for a deferred build, leaving it to its worker; true when
+    /// the handles exist (or the build failed).
+    bool WaitHandlesFor(std::chrono::nanoseconds limit) const {
+        if (HandlesReady()) {
+            return true;
+        }
+        ResogunStats::WaitTimer timer{ResogunStats::handle_wait_ns};
+        ResogunStats::handle_waits.fetch_add(1, std::memory_order_relaxed);
+        return handle_job.WaitFor(limit) && HandlesReady();
+    }
+
+    /// resogun: built under g_resogun_restore_only without a stored binary: no Vulkan pipeline
+    /// exists, and the pipeline must not be published.
+    bool RestoreMissed() const noexcept {
+        return restore_missed;
+    }
+
     // resogun: switch from compiler-owned snapshots to live stage data on publication.
     void PublishStages(std::span<const Shader::Info*, MaxShaderStages> infos) {
         std::ranges::copy(infos, stages.begin());
@@ -209,6 +248,7 @@ private:
     std::shared_ptr<OptimizedPipeline> optimized;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
     vk::UniquePipeline square_pipeline;
+    bool restore_missed = false;
     std::atomic<bool> handles_ready{true};
     AsyncJob<bool> handle_job;
 };

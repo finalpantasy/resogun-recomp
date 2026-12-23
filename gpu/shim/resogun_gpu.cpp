@@ -119,7 +119,22 @@ void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
         },
         [](uintptr_t address, uint64_t size) { Memory::Instance()->GetRasterizer()->UnmapMemory(address, size); },
         [](uintptr_t address, uint64_t size) {
-            Memory::Instance()->GetRasterizer()->InvalidateMemory(address, size);
+            // resogun: a guest protect leaves the contents as they were, so the GPU's copies
+            // stay valid; only the watches it overwrote go back. Everybody's Golf protects
+            // 64 GiB at 0x3000000000 twice at each hole start: invalidating that waited for
+            // pending readbacks and marked everything in it CPU-modified (up to 33 ms a call;
+            // a re-protect takes 0.3-17 ms).
+            // RESOGUN_PROTECT_INVALIDATE=1 invalidates as before.
+            static const bool invalidate = [] {
+                const char* e = std::getenv("RESOGUN_PROTECT_INVALIDATE");
+                return e && e[0] == '1';
+            }();
+            auto* r = Memory::Instance()->GetRasterizer();
+            if (invalidate) {
+                r->InvalidateMemory(address, size);
+            } else {
+                r->ReprotectMemory(address, size);
+            }
         });
 }
 void MemoryManager::InvalidateMemory(VAddr address, u64 size) {

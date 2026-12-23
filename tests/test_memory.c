@@ -142,6 +142,32 @@ static void hook_queue_grows(void) {
     CHECK(pending_count == 0);
 }
 
+/* A protect that only takes write access away records it for the guest but leaves the host pages
+ * writable and the GPU unnotified; giving write access back changes nothing either. One that
+ * takes read access away is applied to the host pages again, writable ones included. */
+static void write_revoke_keeps_host_pages(void) {
+    void *p = NULL;
+    CHECK(map_flexible(&p, 2 * PAGE, 3, 0) == 0 && p);
+    unsigned char *m = p;
+    const size_t before = event_count;
+    CHECK(kernel_mprotect(m, 2 * PAGE, 1) == 0);
+    const Vma *v = vma_at((uintptr_t)m);
+    CHECK(v && v->prot == 1 && v->lax && (enforced_prot(v) & PROT_WRITE));
+    m[0] = 0x5A; /* the host page kept write access */
+    CHECK(m[0] == 0x5A);
+    CHECK(kernel_mprotect(m, 2 * PAGE, 3) == 0);
+    v = vma_at((uintptr_t)m);
+    CHECK(v && v->prot == 3 && !v->lax);
+    CHECK(event_count == before);
+    CHECK(kernel_mprotect(m, 2 * PAGE, 1) == 0 && kernel_mprotect(m, 2 * PAGE, 0) == 0);
+    v = vma_at((uintptr_t)m);
+    CHECK(v && v->prot == 0 && !v->lax && enforced_prot(v) == 0);
+    CHECK(event_count == before + 1 && events[before].kind == EVENT_INVALIDATE);
+    CHECK(kernel_mprotect(m, 2 * PAGE, 3) == 0);
+    CHECK(m[0] == 0x5A);
+    CHECK(direct_unmap(m, 2 * PAGE) == 0);
+}
+
 /* Backing-view writes (fence labels) land whole at any alignment, below and above 64 bytes. */
 static void write_backing_stores_each_byte(void) {
     void *p = NULL;
@@ -164,7 +190,8 @@ int main(void) {
     fixed_map_retires_before_replacing();
     hook_queue_grows();
     write_backing_stores_each_byte();
+    write_revoke_keeps_host_pages();
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
-    printf("PASS: flexible split keeps each half's pages, fixed maps retire the GPU's view before replacing, hook queue grows, backing writes (%zu GPU notifications)\n", event_count);
+    printf("PASS: flexible split keeps each half's pages, fixed maps retire the GPU's view before replacing, hook queue grows, backing writes, write revokes keep host pages (%zu GPU notifications)\n", event_count);
     return 0;
 }

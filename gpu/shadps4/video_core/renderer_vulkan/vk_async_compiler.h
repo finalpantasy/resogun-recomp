@@ -131,6 +131,10 @@ public:
         }
         return ran;
     }
+    /// Waits at most `limit` for the task without running it here; true when it has finished.
+    bool WaitFor(std::chrono::nanoseconds limit) const {
+        return !future.valid() || future.wait_for(limit) == std::future_status::ready;
+    }
     std::optional<T> Poll() {
         if (!future.valid() || future.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
             return std::nullopt;

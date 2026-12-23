@@ -20,6 +20,9 @@ enum class BlobType : u32 {
     ShaderProfile,
 };
 
+/// resogun: a shader binary of two words, this and N, stands for the program's binary N.
+constexpr u32 SameBlobMagic = 0x454d4153;
+
 class DataBase {
 public:
     static DataBase& Instance() {
@@ -32,6 +35,8 @@ public:
         return opened;
     }
     void FinishPreload();
+    /// resogun: returns once everything saved so far is written.
+    void Flush();
     /// resogun: removes every cached blob (an incompatible cache is rebuilt, not ignored).
     void Clear();
 

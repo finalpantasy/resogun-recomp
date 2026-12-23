@@ -63,7 +63,11 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     gc_budget_logged = instance.GetTotalMemoryBudget();
 }
 
-// The collector's marks for a device-local budget (after the system reserve): shadPS4's rule.
+// The collector's marks for a device-local budget (after the system reserve): shadPS4's rule, but
+// images stay until 60% of the budget is used. The rule alone gave an 8 GB card 40% (2.6 GB), which
+// the game's targets and textures always exceed: a GeForce RTX 2070 Super evicted about 100 images a
+// second for whole rounds. The critical mark, where images still in use go too,
+// is unchanged: more use of the card's memory than that was suspected in a lost device (issue #6).
 void TextureCache::SetGcMemoryMarks(s64 device_local_memory) {
     const s64 min_spacing_expected = device_local_memory - 1_GB;
     const s64 min_spacing_critical = device_local_memory - 512_MB;
@@ -71,7 +75,9 @@ void TextureCache::SetGcMemoryMarks(s64 device_local_memory) {
     const s64 min_vacancy_expected = (6 * mem_threshold) / 10;
     const s64 min_vacancy_critical = (2 * mem_threshold) / 10;
     pressure_gc_memory = static_cast<u64>(
-        std::max<u64>(std::min(device_local_memory - min_vacancy_expected, min_spacing_expected),
+        std::max<u64>(std::min(std::max(device_local_memory - min_vacancy_expected,
+                                        device_local_memory / 10 * 6),
+                               min_spacing_expected),
                       DEFAULT_PRESSURE_GC_MEMORY));
     critical_gc_memory = static_cast<u64>(
         std::max<u64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
@@ -124,6 +130,28 @@ static void ReadGuestBacking(u64 address, u8* dest, u64 size) {
     runtime_memory_read_backing(static_cast<uintptr_t>(address), dest, size);
 }
 
+// resogun: a download copies `width` texels of each `pitch`-wide row into the staging buffer and
+// leaves the rest of the row as it was, but the whole pitch * height block is then written to the
+// guest. Without this the row padding got stale staging bytes: Eagle City hole 8 reads past the
+// edge of a 272-wide (pitch 288) R16F terrain target, and the garbage there raised the lie and
+// putting grids into spikes (issue 5). The GPU never writes the padding, so it keeps the guest's
+// bytes, read here before the copy is recorded.
+static void KeepRowPadding(const ImageInfo& info, const Vulkan::StagingBufferRef& staging,
+                           u64 size) {
+    const u32 bytes_per_pixel = info.num_bits / 8;
+    if (info.props.is_tiled || info.props.is_block || bytes_per_pixel == 0 ||
+        info.pitch <= info.size.width) {
+        return;
+    }
+    const u64 row = u64{info.pitch} * bytes_per_pixel;
+    const u64 used = u64{info.size.width} * bytes_per_pixel;
+    for (u64 offset = 0; offset + row <= size; offset += row) {
+        ReadGuestBacking(info.guest_address + offset + used, staging.mapped + offset + used,
+                         row - used);
+    }
+    staging.Flush();
+}
+
 void TextureCache::RetireReadbacks() {
     pending_readbacks.Retire([this](u64 tick) { return scheduler.IsFree(tick); },
         [this](auto& entry) {
@@ -145,14 +173,14 @@ void TextureCache::RetireReadbacks() {
 }
 
 bool TextureCache::ResolveReadbacks(VAddr address, u64 size, bool assume_locks,
-                                    ReadbackSource source) {
+                                    ReadbackSource source, bool bytes_only) {
     if (!deferred_readbacks || !has_pending_readbacks.load(std::memory_order_acquire)) return false;
     // resogun: image uploads read, and frees drop, exactly the image's bytes. A copy of a
     // neighboring image that only shares a page is published later over other bytes. Only with
     // stale readbacks: otherwise pending pages are read-protected and the copy threads fault.
-    const bool exact = ExactReadbackWaits() &&
+    const bool exact = bytes_only || (ExactReadbackWaits() &&
         (source == ReadbackSource::ImageRefresh || source == ReadbackSource::BufferForImage ||
-         source == ReadbackSource::ImageFree);
+         source == ReadbackSource::ImageFree));
     {
         std::scoped_lock lock{readback_mutex};
         // Stale mode, byte rule: a game can write every frame to the page that holds a
@@ -164,8 +192,14 @@ bool TextureCache::ResolveReadbacks(VAddr address, u64 size, bool assume_locks,
                     pending_readbacks.FillSnapshots(ReadGuestBacking); // before the page opens
                     UnwatchReadback(entry);
                 });
-        } else if (source == ReadbackSource::CpuWrite &&
+        } else if ((source == ReadbackSource::CpuWrite ||
+                    (source == ReadbackSource::CpuRead && edge_reads)) &&
                    !ResogunToggle::Disabled(ResogunToggle::ReadbackEdgeWrites)) {
+            // resogun: reads too. Everybody's Golf reads 8 bytes beside images it reads back
+            // (the 1024x1 ramp, a 256x256 map) on their first or last page, never their bytes
+            // while a copy is pending: each read waited for the GPU to finish the frame's
+            // submission (8-48 ms, the hitches when a shot reaches the green).
+            // RESOGUN_READBACK_EDGE_READS=0 makes reads wait again.
             readbacks_released += pending_readbacks.ReleaseEdge(address, size,
                 [this](u64 page, u64 bytes) {
                     pending_readbacks.FillSnapshots(ReadGuestBacking); // before the page opens
@@ -196,10 +230,32 @@ bool TextureCache::ResolveReadbacks(VAddr address, u64 size, bool assume_locks,
             waited = !scheduler.IsFree(tick);
             const auto start = diag ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
+            const u64 current_tick = scheduler.CurrentTick();
+            const u64 gpu_tick = scheduler.GetWorkSemaphore()->KnownGpuTick();
             scheduler.Wait(tick);
             if (diag) {
                 wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now() - start).count();
+                // resogun (RESOGUN_PERF_DIAG): a long wait, and what it waited behind: an
+                // unsubmitted copy (tick == current) or submissions the GPU had not reached.
+                if (wait_ns > 8'000'000) {
+                    const auto image = std::ranges::find_if(readback_images, [&](const auto& r) {
+                        return r.copies && address < r.address + r.Bytes() &&
+                               r.address < address + size;
+                    });
+                    std::printf("Readback wait: %.1f ms, %s at %#llx size %#llx (%s); copy tick "
+                                "%llu, current %llu, GPU done %llu\n",
+                                wait_ns / 1e6, ReadbackSourceName(source),
+                                static_cast<unsigned long long>(address),
+                                static_cast<unsigned long long>(size),
+                                image != readback_images.end()
+                                    ? fmt::format("{}x{} {}", image->width, image->height,
+                                                  vk::to_string(image->format)).c_str()
+                                    : "image not in report",
+                                static_cast<unsigned long long>(tick),
+                                static_cast<unsigned long long>(current_tick),
+                                static_cast<unsigned long long>(gpu_tick));
+                }
             }
             RetireReadbacks();
         }
@@ -250,7 +306,12 @@ void TextureCache::ReportImageCreates() {
     std::scoped_lock lock{mutex};
     static constexpr const char* bindings[] = {"texture", "storage", "render target",
                                                "depth target", "video out"};
-    std::printf("Image creates: %llu in 5 s\n", static_cast<unsigned long long>(images_created));
+    std::printf("Image creates: %llu in 5 s; video memory in use %llu MiB (collection from %llu, "
+                "pressure %llu)\n",
+                static_cast<unsigned long long>(images_created),
+                static_cast<unsigned long long>(total_used_memory >> 20),
+                static_cast<unsigned long long>(trigger_gc_memory >> 20),
+                static_cast<unsigned long long>(pressure_gc_memory >> 20));
     std::ranges::sort(create_stats, std::greater{}, &CreateStat::count);
     for (u32 i = 0; i < 8 && create_stats[i].count; ++i) {
         const auto& s = create_stats[i];
@@ -368,6 +429,11 @@ void TextureCache::ProcessDownloadImages() {
                                 "on a shared page\n",
                                 static_cast<unsigned long long>(readbacks_neighbors));
                     readbacks_released = readbacks_neighbors = 0;
+                } else if (readbacks_released) {
+                    std::printf("Readback edge pages released: %llu CPU accesses beside a copy "
+                                "went on without waiting\n",
+                                static_cast<unsigned long long>(readbacks_released));
+                    readbacks_released = 0;
                 }
                 if (readbacks_kept_cpu_bytes) {
                     std::printf("Readback CPU writes kept: %llu bytes the CPU wrote on a released "
@@ -419,6 +485,7 @@ std::optional<TextureCache::PendingDownload> TextureCache::RecordImageDownload(I
     ASSERT(download_size <= image.info.guest_size);
     const auto download =
         runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, true);
+    KeepRowPadding(image.info, download, download_size);
     const vk::BufferImageCopy image_download = {
         .bufferOffset = download.offset,
         .bufferRowLength = image.info.pitch,
@@ -450,6 +517,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     ASSERT(download_size <= image.info.guest_size);
     const auto download =
         runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, !sync);
+    KeepRowPadding(image.info, download, download_size);
     const vk::BufferImageCopy image_download = {
         .bufferOffset = download.offset,
         .bufferRowLength = image.info.pitch,
@@ -582,6 +650,35 @@ void TextureCache::SynchronizeAlias(ImageId image_id) {
     const std::optional reverse = GetAliasCopyExtent(dst.info, current.info);
     if (reverse && Covers(*reverse, current.info) && !Covers(*extent, dst.info)) {
         state.backing = image_id, state.backing_uid = dst.image_uid;
+    }
+}
+
+void TextureCache::SynchronizeRamp(ImageId image_id) {
+    Image& image = slot_images[image_id];
+    if (False(image.flags & ImageFlagBits::RampSibling)) {
+        return;
+    }
+    const auto page = page_table.find(image.info.guest_address >> Traits::PageBits);
+    if (page == nullptr) {
+        return;
+    }
+    const auto is_1d = [](AmdGpu::ImageType type) { return type == AmdGpu::ImageType::Color1D; };
+    for (const ImageId sibling_id : *page) {
+        Image& sibling = slot_images[sibling_id];
+        if (&sibling == &image || sibling.info.guest_address != image.info.guest_address ||
+            sibling.info.guest_size != image.info.guest_size ||
+            sibling.info.size != image.info.size ||
+            is_1d(sibling.info.type) == is_1d(image.info.type) ||
+            False(sibling.flags & ImageFlagBits::GpuModified) ||
+            sibling.alias_generation <= image.alias_generation) {
+            continue;
+        }
+        // The sibling was drawn since this image last had its contents (UpdateImage has just
+        // applied any CPU upload, so it cannot overwrite them).
+        runtime.CopyImage(&sibling, &image);
+        image.alias_generation = sibling.alias_generation;
+        image.flags |= ImageFlagBits::GpuModified;
+        return;
     }
 }
 
@@ -922,23 +1019,18 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
-        // resogun: the same one-row memory bound once as a 2D and once as a 1D texture
-        // (Everybody's Golf ramps). A 1D view of a 2D Vulkan image is not valid, so the image is
-        // recreated with the type this binding asks for.
+        // resogun: the same one-row memory bound once as a 2D and once as a 1D image (Everybody's
+        // Golf ramps: drawn as a 1024x1 render target, then sampled as a 1D texture, every frame).
+        // A 1D view of a 2D Vulkan image is not valid, so each type gets an image of its own,
+        // kept side by side; FindImage copies the newer GPU write between them. Recreating the
+        // image on every switch was ~270 times a second in a round, and each recreation moved
+        // registry_generation, which drops FindImage's cached lookups for all images.
         const auto is_1d = [](AmdGpu::ImageType type) { return type == AmdGpu::ImageType::Color1D; };
         if (image_info.guest_size == cache_image.info.guest_size &&
             image_info.size == cache_image.info.size &&
             is_1d(image_info.type) != is_1d(cache_image.info.type) &&
             IsVulkanFormatCompatible(cache_image.info.pixel_format, image_info.pixel_format)) {
-            // The first 8, then every power of two, so a log shows how often this repeats.
-            static std::atomic<u32> logged{};
-            const u32 count = logged.fetch_add(1) + 1;
-            if (count <= 8 || (count & (count - 1)) == 0) {
-                LOG_ERROR(Render_Vulkan, "resogun: {}x{} image at {:#x} recreated as type {} ({} times)",
-                          image_info.size.width, image_info.size.height, image_info.guest_address,
-                          static_cast<int>(image_info.type), count);
-            }
-            return {ExpandImage(image_info, cache_image_id), -1, -1};
+            return {merged_image_id, -1, -1};
         }
 
         const bool pow2_padding_only =
@@ -948,6 +1040,23 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             image_info.pitch == cache_image.info.pitch && image_info.resources.levels == 1 &&
             cache_image.info.resources.levels == 1 && image_info.resources.layers == 1 &&
             cache_image.info.resources.layers == 1;
+
+        // resogun: a render target that is wider or taller than the cached image at its address,
+        // in memory of the same size or less (same pitch, other width). Everybody's Golf draws each
+        // hole's lie and height maps into one block, one hole after another: 262x351 and later
+        // 312x351, both with pitch 512. Taken as a view below, the cached 262-wide image clipped
+        // the draw, columns 262 to 311 stayed empty, and the game judged that strip of Eagle City
+        // hole 8 out of bounds and drew no shot grid there. The request gets an image of its own.
+        if (binding == BindingType::RenderTarget && image_info.resources.levels == 1 &&
+            cache_image.info.resources.levels == 1 &&
+            image_info.guest_size <= cache_image.info.guest_size &&
+            (image_info.size.width > cache_image.info.size.width ||
+             image_info.size.height > cache_image.info.size.height)) {
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
 
         // Size and resources are less than or equal, use image view.
         if (image_info.pixel_format != cache_image.info.pixel_format ||
@@ -1185,6 +1294,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         cached.format == info.pixel_format && cached.type == info.type &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
         cached.needs_native == desc.needs_native && cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
+        False(slot_images[cached.image_id].flags & ImageFlagBits::RampSibling) &&
         !ResogunToggle::Disabled(ResogunToggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
@@ -1203,6 +1313,25 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                          [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });
 
     ImageId image_id{};
+
+    // resogun: a one-row ramp kept as a 1D and a 2D image (ResolveOverlap). Both are flagged
+    // RampSibling: every binding of either then reaches SynchronizeRamp (UpdateImage), which
+    // copies the other's newer GPU write. They also skip the lookup cache above.
+    const auto is_1d = [](AmdGpu::ImageType type) { return type == AmdGpu::ImageType::Color1D; };
+    const auto is_sibling = [&](const Image& image) {
+        return image.info.guest_address == info.guest_address &&
+               image.info.guest_size == info.guest_size && image.info.size == info.size &&
+               is_1d(image.info.type) != is_1d(info.type);
+    };
+    ImageId ramp_sibling{};
+    if (info.size.height == 1 && info.size.depth == 1) {
+        for (const ImageId id : image_ids) {
+            if (is_sibling(slot_images[id])) {
+                ramp_sibling = id;
+                slot_images[id].flags |= ImageFlagBits::RampSibling;
+            }
+        }
+    }
 
     // Check for a perfect match first
     for (const auto& cache_id : image_ids) {
@@ -1305,6 +1434,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     Image& image = slot_images[image_id];
     image.tick_accessed_last = scheduler.CurrentTick();
     TouchImage(image);
+    if (ramp_sibling && !is_sibling(image)) {
+        image.flags |= ImageFlagBits::RampSibling;
+    }
 
     // resogun diagnostics: RESOGUN_WATCH_IMAGE=<hex address> logs every uncached lookup whose range
     // covers that address: what was asked, what was cached there and which image it got.
@@ -1835,10 +1967,22 @@ void TextureCache::GarbageCollectImages() {
     u64 ticks_to_destroy = 0;
     size_t num_deletions = 0;
 
+    // resogun: below the pressure mark an image is evicted once unused for a minute, not 16
+    // ticks (about half a second here, ticks being GPU submissions at ~30 a second). Everybody's
+    // Golf comes back to its course textures every few seconds: on a 16 GB card with 4 GB in
+    // use (collection from 3 GB) it rebuilt 100-600 textures every 5 s, 90% of them evicted
+    // shortly before, and their uploads (500-800 MB at once) made frames of 50-67 ms. Under
+    // pressure and at the critical mark the old ages hold, so a card short of memory frees it
+    // as fast as before.
+    const u64 idle_minute = [&] {
+        constexpr u64 Seconds = 60;
+        const u64 size = gc_tick_at_second.size();
+        return gc_tick - gc_tick_at_second[(gc_last_second - Seconds) % size];
+    }();
     const auto configure = [&](bool allow_aggressive) {
         pressured = total_used_memory >= pressure_gc_memory;
         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
-        ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
+        ticks_to_destroy = aggresive ? 160 : pressured ? 80 : std::max<u64>(16, idle_minute);
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
     };
@@ -1957,6 +2101,17 @@ void TextureCache::RunGarbageCollector() {
     {
         std::scoped_lock lock{mutex};
         ApplyBackingWrites();
+    }
+    const u64 second = u64(std::chrono::duration_cast<std::chrono::seconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count());
+    if (second != gc_last_second) {
+        const u64 size = gc_tick_at_second.size();
+        for (u64 s = std::max(gc_last_second + 1, second - std::min(second, size - 1)); s <= second;
+             ++s) {
+            gc_tick_at_second[s % size] = gc_tick;
+        }
+        gc_last_second = second;
     }
 
     GarbageCollectImages();

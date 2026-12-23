@@ -602,12 +602,31 @@ void ConstantPropagation(IR::Block& block, IR::Inst& inst) {
     }
 }
 
-void ConstantPropagationPass(IR::BlockList& program) {
+// Unpacking what was just packed gives the value rounded to the packed format, not the value.
+static bool RoundsToFormat(const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::UnpackHalf2x16:
+    case IR::Opcode::UnpackUnorm2x16:
+    case IR::Opcode::UnpackSnorm2x16:
+    case IR::Opcode::UnpackUnorm4x8:
+    case IR::Opcode::UnpackSnorm4x8:
+    case IR::Opcode::UnpackUfloat10_11_11:
+    case IR::Opcode::UnpackUnorm2_10_10_10:
+    case IR::Opcode::UnpackSnorm2_10_10_10:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void ConstantPropagationPass(IR::BlockList& program, bool keep_rounding) {
     const auto end{program.rend()};
     for (auto it = program.rbegin(); it != end; ++it) {
         IR::Block* const block{*it};
         for (IR::Inst& inst : block->Instructions()) {
-            ConstantPropagation(*block, inst);
+            if (!keep_rounding || !RoundsToFormat(inst)) {
+                ConstantPropagation(*block, inst);
+            }
         }
     }
 }

@@ -143,8 +143,12 @@ private:
     static void RunGuestCopy(const ResogunCopy::Item& item);
     void SmallGuestCopy(const ResogunCopy::Item& item);
 
+    /// resogun: page bytes a read-only upload copied around [needed, needed_end) without
+    /// waiting for a pending readback over them; the caller marks them CPU-modified again.
+    using SkippedRanges = boost::container::small_vector<std::pair<VAddr, u64>, 2>;
     const Buffer* UploadCopies(const Buffer* arena, std::span<vk::BufferCopy> copies,
-                               size_t total_size_bytes);
+                               size_t total_size_bytes, VAddr needed = 0, VAddr needed_end = 0,
+                               SkippedRanges* skipped = nullptr);
 
     bool SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size);
 
@@ -190,6 +194,9 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+    /// resogun: backing memory is handed out from chunks (see EnsureResident).
+    vk::DeviceMemory resident_chunk{};
+    u64 resident_chunk_used{};
 
     u32 arena_memory_type_index{};
     u32 block_size{};

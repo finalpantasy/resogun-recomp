@@ -122,6 +122,8 @@ public:
 
     [[nodiscard]] U8 LoadBufferU8(const Value& handle, const Value& address, BufferInstInfo info);
     [[nodiscard]] U16 LoadBufferU16(const Value& handle, const Value& address, BufferInstInfo info);
+    /// resogun: `index`, or 0 when the draw binds one element (BufferResource::known_stride).
+    [[nodiscard]] U32 BufferElement(const Value& handle, const U32& index);
     [[nodiscard]] Value LoadBufferU32(int num_dwords, const Value& handle, const Value& address,
                                       BufferInstInfo info);
     [[nodiscard]] U64 LoadBufferU64(const Value& handle, const Value& address, BufferInstInfo info);

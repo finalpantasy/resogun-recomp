@@ -19,6 +19,9 @@ namespace Libraries::Kernel {
 // such device or address", and a reused handle value could be waited on or closed instead).
 // resogun: the jthread is only touched under a mutex; a join from another thread takes it out of
 // the object first and waits on its own copy, so the lock is never held while blocking.
+// A stop goes through a stop source the object keeps, so it also reaches a thread whose jthread
+// another thread has already taken to join: the demuxer joins a decoder at end of file, and the
+// game's sceAvPlayerStop then has to end that decoder for the demuxer's join to return.
 class Thread {
 public:
     Thread() = default;
@@ -32,6 +35,7 @@ public:
                 runtime_thread_attach_host("resogun:hle");
                 func(stop);
             });
+            stop_source = thread.get_stop_source();
         }
         Finish(old, true);
     }
@@ -45,14 +49,18 @@ public:
     void Stop() { Take(true); }
 
 private:
+    // With the jthread already taken by another thread's join, a stop is only requested: that
+    // other thread is the one waiting for the end.
     void Take(bool stop) {
         std::jthread taken;
+        std::stop_source source{std::nostopstate};
         {
             std::lock_guard lock(mutex);
-            if (!thread.joinable()) return;
+            if (stop) source = stop_source;
             taken = std::move(thread);
         }
-        Finish(taken, stop);
+        source.request_stop();
+        Finish(taken, false);
     }
     // Called from guest code, which a C++ exception cannot unwind: a failed join is logged and
     // the thread detached instead.
@@ -70,5 +78,6 @@ private:
 
     mutable std::mutex mutex;
     std::jthread thread;
+    std::stop_source stop_source{std::nostopstate}; // of the last thread Run started
 };
 } // namespace Libraries::Kernel

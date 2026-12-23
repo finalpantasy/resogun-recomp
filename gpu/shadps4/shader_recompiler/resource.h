@@ -88,9 +88,20 @@ struct BufferResource {
     bool is_formatted{};
     SharpFetchPostOp post_op{};
     u32 post_op_dw1_mask{};
+    /// resogun: the element size when the shader takes "one element for the whole draw" (the game
+    /// binds stride 0) from the push data instead of being translated again for it; 0: it does not.
+    u32 known_stride{};
 
     bool IsSpecial() const noexcept {
         return buffer_type != BufferType::Guest;
+    }
+
+    /// The stride the shader is translated for.
+    u32 ElementStride(const AmdGpu::Buffer& sharp) const noexcept {
+        return sharp.stride == 0 && known_stride != 0 && !sharp.swizzle_enable &&
+                       !sharp.add_tid_enable
+                   ? known_stride
+                   : u32(sharp.stride);
     }
 
     constexpr AmdGpu::Buffer GetSharp(const auto& info) const noexcept {
@@ -117,6 +128,13 @@ enum class MipStorageFallbackMode : u16 {
     ConstantIndex,
 };
 
+/// resogun: RESOGUN_MERGE_ARRAYS=0/1; on by default with graphics pipeline libraries
+/// (ImageResource::ViewType). It changes recompiled SPIR-V.
+inline bool& MergeOneLayerArrays() {
+    static bool enabled = false;
+    return enabled;
+}
+
 struct ImageResource {
     SharpFetch<AmdGpu::Image> sharp_fetch{};
     bool is_depth{};
@@ -141,6 +159,20 @@ struct ImageResource {
         }
         return image.width == image.height && image.NumViewLayers(true) % 6 == 0 &&
                image.base_array % 6 == 0;
+    }
+
+    /// resogun: the view a draw binds this image with, which the shader's type follows. With
+    /// MergeOneLayerArrays() a plain 2D texture read by an array instruction is a one-layer array:
+    /// the game binds either kind to the same shader, and each combination was a shader of its own.
+    /// Normalized sampling clamps the layer to the only one, so the texels are the same. Other
+    /// accesses (texel loads, size queries, storage) do not clamp and keep the 2D view.
+    AmdGpu::ImageType ViewType(const AmdGpu::Image& image) const noexcept {
+        const auto type = image.GetViewType(is_array);
+        if (type == AmdGpu::ImageType::Color2D && is_array && !is_written && !is_atomic &&
+            !needs_native && MergeOneLayerArrays()) {
+            return AmdGpu::ImageType::Color2DArray;
+        }
+        return type;
     }
 
     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
@@ -241,9 +273,10 @@ struct PushData {
     std::array<u32, NUM_USER_DATA_REGS> ud_regs;
     std::array<u8, NUM_BUFFERS> buf_offsets;
 
-    void AddOffset(u32 binding, u32 offset) {
+    /// `one_element` (BufferResource::known_stride) takes bit 0: offsets are whole dwords.
+    void AddOffset(u32 binding, u32 offset, bool one_element = false) {
         ASSERT(offset < 256 && binding < buf_offsets.size());
-        buf_offsets[binding] = offset;
+        buf_offsets[binding] = offset | u32(one_element);
     }
 };
 static_assert(sizeof(PushData) <= 128,

@@ -134,6 +134,9 @@ static void describe_address(char *out, size_t size, uintptr_t address) {
     }
     snprintf(out,size,"%p",(void *)address);
 }
+/* resogun (RESOGUN_PERF_DIAG): the module, or guest offset, of an address, for the GPU side's
+ * reports (the instruction whose fault asked for a buffer readback). */
+void runtime_describe_address(char *out, size_t size, uintptr_t address) { describe_address(out,size,address); }
 static int fatal_reported;
 static LONG fatal_exception(EXCEPTION_POINTERS *info) {
     if (__atomic_exchange_n(&fatal_reported,1,__ATOMIC_ACQ_REL)) { Sleep(INFINITE); }
@@ -555,6 +558,11 @@ typedef struct { uint64_t key; uintptr_t rip, caller; uint32_t count; uint16_t t
 static ProfThread prof_threads[PROF_THREADS];
 static int prof_count;
 static ProfSlot *prof_slots;
+/* GOLF_PROFILE_HITCH=ms: the samples are kept per displayed frame, and a frame shown at least that
+ * long after the previous one prints its hottest (thread, address) pairs; the windows are off. */
+enum { PROF_TOUCHED = 8192 };
+static unsigned prof_hitch_ms;
+static uint32_t prof_touched[PROF_TOUCHED], prof_touched_count;
 static uint64_t thread_cpu_100ns(HANDLE h) {
     FILETIME created,exited,kernel,user;
     if (!GetThreadTimes(h,&created,&exited,&kernel,&user)) return 0;
@@ -616,7 +624,10 @@ static void prof_sample(int index) {
     const uint64_t key=((uint64_t)index<<56)^(uint64_t)rip^((uint64_t)caller<<20);
     for (uint32_t probe=0,slot=(uint32_t)((key*0x9e3779b97f4a7c15ull)>>48);probe<64;++probe,slot=(slot+1)&(PROF_SLOTS-1)) {
         ProfSlot *s=&prof_slots[slot];
-        if (!s->count) { s->key=key; s->rip=rip; s->caller=caller; s->thread=(uint16_t)index; s->count=1; return; }
+        if (!s->count) {
+            if (prof_hitch_ms) { if (prof_touched_count>=PROF_TOUCHED) return; prof_touched[prof_touched_count++]=slot; }
+            s->key=key; s->rip=rip; s->caller=caller; s->thread=(uint16_t)index; s->count=1; return;
+        }
         if (s->key==key && s->rip==rip && s->caller==caller && s->thread==index) { ++s->count; return; }
     }
 }
@@ -636,7 +647,9 @@ static void prof_report(unsigned seconds) {
     uint32_t used=0;
     for (uint32_t i=0;i<PROF_SLOTS;++i) if (prof_slots[i].count) { prof_slots[used++]=prof_slots[i]; total+=prof_slots[i].count; }
     qsort(prof_slots,used,sizeof(ProfSlot),prof_by_count);
-    for (uint32_t i=0;i<used && i<PROF_TOP;++i) {
+    static uint32_t top=0; /* GOLF_PROFILE_TOP: how many (thread, address) pairs a window lists */
+    if (!top) { const char *e=getenv("GOLF_PROFILE_TOP"); top=e && atoi(e)>0 ? (uint32_t)atoi(e) : PROF_TOP; }
+    for (uint32_t i=0;i<used && i<top;++i) {
         char where[MAX_PATH+64], from[MAX_PATH+64]="";
         describe_address(where,sizeof(where),prof_slots[i].rip);
         if (prof_slots[i].caller) { strcpy(from," < "); describe_address(from+3,sizeof(from)-3,prof_slots[i].caller); }
@@ -646,6 +659,38 @@ static void prof_report(unsigned seconds) {
     memset(prof_slots,0,sizeof(ProfSlot)*PROF_SLOTS);
     fflush(stderr);
 }
+/* Hitch mode: at each new displayed frame, prints the last frame's samples when it took at least
+ * prof_hitch_ms, then clears them. */
+static void prof_hitch_check(void) {
+    static unsigned long long last_flips;
+    static LARGE_INTEGER last_at, freq;
+    const unsigned long long flips=resogun_gpu_flips();
+    if (flips==last_flips) return;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    const double ms=last_at.QuadPart ? 1000.0*(double)(now.QuadPart-last_at.QuadPart)/(double)freq.QuadPart : 0.0;
+    if (ms>=prof_hitch_ms && prof_touched_count) {
+        static ProfSlot sorted[PROF_TOUCHED];
+        uint32_t total=0;
+        for (uint32_t i=0;i<prof_touched_count;++i) { sorted[i]=prof_slots[prof_touched[i]]; total+=sorted[i].count; }
+        qsort(sorted,prof_touched_count,sizeof(ProfSlot),prof_by_count);
+        fprintf(stderr,"Hitch: %.1f ms frame (flip %llu), %u samples\n",ms,flips,total);
+        static uint32_t top=0;
+        if (!top) { const char *e=getenv("GOLF_PROFILE_TOP"); top=e && atoi(e)>0 ? (uint32_t)atoi(e) : 25; }
+        for (uint32_t i=0;i<prof_touched_count && i<top;++i) {
+            char where[MAX_PATH+64], from[MAX_PATH+64]="";
+            describe_address(where,sizeof(where),sorted[i].rip);
+            if (sorted[i].caller) { strcpy(from," < "); describe_address(from+3,sizeof(from)-3,sorted[i].caller); }
+            fprintf(stderr,"Hitch: %4u %-22s %s%s\n",sorted[i].count,prof_threads[sorted[i].thread].name,where,from);
+        }
+        fflush(stderr);
+    }
+    for (uint32_t i=0;i<prof_touched_count;++i) memset(&prof_slots[prof_touched[i]],0,sizeof(ProfSlot));
+    prof_touched_count=0;
+    last_flips=flips;
+    last_at=now;
+}
 static DWORD WINAPI prof_thread(void *unused) {
     (void)unused;
     SetThreadDescription(GetCurrentThread(),L"golf:Profiler");
@@ -653,12 +698,17 @@ static DWORD WINAPI prof_thread(void *unused) {
     const unsigned seconds=(unsigned)strtoul(getenv("GOLF_PROFILE"),NULL,10);
     const ULONGLONG window=(ULONGLONG)(seconds ? seconds : 10)*1000;
     ULONGLONG start=GetTickCount64(), refreshed=0;
+    /* Hitch mode samples every 2 ms: Sleep keeps to the 15.6 ms system tick unless raised. */
+    HANDLE tick=prof_hitch_ms ? CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS) : NULL;
     for (;;) {
         const ULONGLONG now=GetTickCount64();
         if (now-refreshed>=1000) { prof_refresh(); refreshed=now; }
         for (int i=0;i<prof_count;++i) prof_sample(i);
-        if (now-start>=window) { prof_report((unsigned)((now-start)/1000)); start=now; }
-        Sleep(4);
+        if (prof_hitch_ms) prof_hitch_check();
+        else if (now-start>=window) { prof_report((unsigned)((now-start)/1000)); start=now; }
+        LARGE_INTEGER due={.QuadPart=-20000}; /* 2 ms, relative, 100 ns units */
+        if (tick && SetWaitableTimer(tick,&due,0,NULL,NULL,FALSE)) WaitForSingleObject(tick,INFINITE);
+        else Sleep(prof_hitch_ms ? 2 : 4);
     }
     return 0;
 }
@@ -667,6 +717,8 @@ static void start_profiler(void) {
     if (!env || !*env || !strcmp(env,"0")) return;
     prof_slots=calloc(PROF_SLOTS,sizeof(ProfSlot));
     if (!prof_slots) return;
+    const char *hitch=getenv("GOLF_PROFILE_HITCH");
+    prof_hitch_ms=hitch && *hitch ? (unsigned)strtoul(hitch,NULL,10) : 0;
     HANDLE h=CreateThread(NULL,0,prof_thread,NULL,0,NULL);
     if (h) CloseHandle(h);
 }
@@ -1233,7 +1285,9 @@ int main(int argc, char **argv) {
     if (gpu_enabled) runtime_game_cheats(image); /* the Cheats page (L3+R3) */
     if (gpu_enabled) runtime_game_golf_sixty(image); /* the 60 FPS option everywhere */
     if (gpu_enabled) runtime_game_golf_resolution(image); /* settings.ini render_height */
+    if (gpu_enabled) runtime_game_golf_cb_order(image); /* issue #6 */
     if (gpu_enabled) runtime_game_golf_collab(image); /* settings.ini collab_items */
+    if (gpu_enabled) runtime_game_golf_room_wind(image); /* each online room its own wind */
     runtime_set_report_hook(loader_report_hook);
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
@@ -1296,3 +1350,7 @@ int main(int argc, char **argv) {
 #endif
     fail("entry unexpectedly returned");
 }
+#ifndef _WIN32
+/* resogun (RESOGUN_PERF_DIAG): the Windows version names the module. */
+void runtime_describe_address(char *out, size_t size, uintptr_t address) { snprintf(out,size,"%p",(void *)address); }
+#endif

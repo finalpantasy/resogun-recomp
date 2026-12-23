@@ -89,6 +89,11 @@ void runtime_file_configure(const char *app0,const char *user) {
     runtime_file_mount("/hostapp",app0);
     mkdir(user,0755);
 }
+/* The host folder of the game's own files, or NULL before runtime_file_configure. */
+const char *runtime_file_app_root(void) {
+    for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,"/app0")) return mounts[i].host;
+    return NULL;
+}
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
 static int translate(const char *guest,char *out,size_t size) {
     if (!guest || !*guest) return ENOENT;

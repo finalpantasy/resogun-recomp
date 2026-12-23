@@ -84,6 +84,10 @@ public:
     void CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds);
     u32 ReadDataFromGds(u32 gsd_offset);
     bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
+    /// resogun: after a guest protect, puts the page watches back (contents did not change).
+    void ReprotectMemory(VAddr addr, u64 size) {
+        page_manager.Reprotect(addr, size);
+    }
     /// GPU thread, before a write the guest can observe (see Scheduler::WaitHostCopies).
     void WaitHostCopies() {
         DrainDrawPipe();
@@ -217,8 +221,10 @@ private:
     bool FilterDrawPasses() const;
     /// True for a draw of the game's motion blur while the motion blur setting is off.
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
+    /// `may_skip`: the draw is left out when its pipeline is still building after the frame's
+    /// wait budget (false for a target's first frame of use, DrawsFreshTarget).
     void DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
-                    bool is_indexed, u32 index_offset);
+                    bool is_indexed, u32 index_offset, bool may_skip);
     static bool DrawPipeWanted();
     bool UseDrawPipe() const;
     bool OnStageA() const;
@@ -533,6 +539,8 @@ private:
     static inline thread_local const AmdGpu::ComputeProgram* stage_cs = nullptr;
     AmdGpu::Regs pipe_regs{};
     bool pipe_synced = false;
+    /// Whether the direct draw being posted may be left out while its pipeline builds (stage A).
+    bool post_may_skip = false;
     std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> pipe_cb_extent{};
     AmdGpu::CbDbExtent pipe_db_extent{};
     /// Stage A: small read-only guest buffers copied into the constant ring for a packet.

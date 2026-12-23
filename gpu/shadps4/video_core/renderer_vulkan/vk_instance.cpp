@@ -21,6 +21,8 @@
 
 #include <vk_mem_alloc.h>
 
+extern "C" int resogun_prepare_shaders(void); // gpu/resogun_gpu.h
+
 namespace Vulkan {
 
 namespace {
@@ -453,12 +455,16 @@ bool Instance::CreateDevice() {
         // AMD reports no width for graphics executables; its own extension has the ISA.
         amd_shader_info = add_extension(VK_AMD_SHADER_INFO_EXTENSION_NAME);
     }
-    // resogun: RESOGUN_PIPELINE_LIBRARY=1 builds graphics pipelines from per-stage libraries
-    // (VK_EXT_graphics_pipeline_library) and fast-links them on a first visit; the optimized
-    // pipeline follows in the background (vk_graphics_pipeline.cpp). Off by default.
+    // resogun: graphics pipelines from per-stage libraries (VK_EXT_graphics_pipeline_library),
+    // fast-linked on a first visit; the optimized pipeline follows in the background
+    // (vk_graphics_pipeline.cpp). On when shaders are prepared before play (vk_shader_prepare.cpp)
+    // and the driver can hand them out for storing; RESOGUN_PIPELINE_LIBRARY=0 or 1 decides itself.
     {
         const char* env = std::getenv("RESOGUN_PIPELINE_LIBRARY");
-        const bool requested = env && env[0] == '1';
+        const bool requested =
+            env && *env ? env[0] == '1'
+                        : resogun_prepare_shaders() && pipeline_binaries &&
+                              vertex_input_dynamic_state && dynamic_state_3;
         const auto gpl_features =
             feature_chain.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
         const auto gpl_props =
@@ -604,6 +610,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{
             .extendedDynamicState3ColorWriteMask =
                 dynamic_state_3_features.extendedDynamicState3ColorWriteMask,
+            .extendedDynamicState3DepthClipEnable =
+                dynamic_state_3_features.extendedDynamicState3DepthClipEnable,
         },
         vk::PhysicalDeviceDepthClipControlFeaturesEXT{
             .depthClipControl = true,
@@ -777,6 +785,11 @@ bool Instance::CreateDevice() {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
     pipeline_binaries =
         InitializePipelineBinaryCache(*device, pipeline_binaries, pipeline_binary_global_key);
+    if (const char* env = std::getenv("RESOGUN_PIPELINE_LIBRARY");
+        graphics_pipeline_library && !pipeline_binary_global_key.keySize && !(env && *env == '1')) {
+        std::printf("Pipeline libraries: off after all, the driver stores no binaries\n");
+        graphics_pipeline_library = false; // nothing could be prepared: as without them
+    }
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     sparse_queue = device->getQueue(sparse_queue_family_index, 0);

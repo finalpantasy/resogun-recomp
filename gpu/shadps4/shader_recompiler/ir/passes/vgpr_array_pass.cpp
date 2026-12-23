@@ -3,11 +3,18 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <bitset>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <span>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -249,6 +256,254 @@ void VgprArrayPass(IR::Program& program, u32 num_allocated_vgprs) {
                 break;
             }
         }
+    }
+}
+
+u32 VgprArrayReduction() {
+    static const u32 reduction = [] {
+        const char* const env = std::getenv("RESOGUN_VGPR_ARRAY_REDUCE");
+        return env && env[0] >= '0' && env[0] <= '2' ? u32(env[0] - '0') : 2u;
+    }();
+    return reduction;
+}
+
+namespace {
+using Slots = std::bitset<IR::NumVectorRegs + 1>;
+
+// The number a value is known to be a multiple of, a power of two.
+u32 KnownMultiple(const IR::Value& value) {
+    const IR::Inst* const inst = value.TryInst();
+    if (!inst) {
+        return 1;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::IMul32:
+        for (size_t i = 0; i < 2; ++i) {
+            // Only powers of two stay a factor when the product wraps.
+            if (inst->Arg(i).IsImmediate() && std::has_single_bit(inst->Arg(i).U32())) {
+                return inst->Arg(i).U32();
+            }
+        }
+        return 1;
+    case IR::Opcode::ShiftLeftLogical32:
+        return inst->Arg(1).IsImmediate() ? 1u << (inst->Arg(1).U32() & 31) : 1u;
+    default:
+        return 1;
+    }
+}
+
+// A relative access as VgprArrayPass makes it: `Select(value < limit, value + first, other)`.
+struct Access {
+    Slots slots;     ///< the ones it can reach
+    IR::Value value; ///< slot - first of the slot it takes, for an index in range
+    u32 first = 0;
+};
+
+Access FindAccess(const IR::Value& index, u32 size) {
+    Access access{.value = index};
+    if (index.IsImmediate()) {
+        if (index.U32() < size) {
+            access.slots.set(index.U32());
+        }
+        return access;
+    }
+    u32 first = 0, step = 1;
+    const IR::Inst* const select = index.Inst();
+    if (select->GetOpcode() == IR::Opcode::SelectU32 && select->Arg(2).IsImmediate() &&
+        !select->Arg(1).IsImmediate()) {
+        access.value = select->Arg(1);
+        if (const IR::Inst* const add = access.value.Inst();
+            add->GetOpcode() == IR::Opcode::IAdd32) {
+            for (size_t i = 0; i < 2; ++i) {
+                // Only with the range check on the value itself: otherwise the sum may have
+                // wrapped, and the first slot is not known.
+                const IR::Inst* const check = select->Arg(0).TryInst();
+                if (add->Arg(i).IsImmediate() && check &&
+                    check->GetOpcode() == IR::Opcode::ULessThan32 &&
+                    check->Arg(0) == add->Arg(1 - i)) {
+                    first = add->Arg(i).U32();
+                    access.value = add->Arg(1 - i);
+                    break;
+                }
+            }
+        }
+        step = KnownMultiple(access.value);
+        // For an index out of range a read gives V0 and a write is dropped, whatever `other` is.
+    }
+    access.first = first;
+    for (u64 i = first; i < size; i += step) {
+        access.slots.set(i);
+    }
+    return access;
+}
+} // namespace
+
+// resogun: a relative access usually steps by the four components of a vector, so it reaches a
+// quarter of the registers. Where that leaves few enough choices, the array is replaced by the
+// registers themselves: a read picks among them by the bits of its index, a write replaces the one
+// its index names. The driver keeps an array in memory, and the two large ground shaders took five
+// times the GPU time of ones without it.
+bool VgprArrayToRegistersPass(IR::Program& program) {
+    constexpr u32 Budget = 24576; ///< selects; NVIDIA took up to 20 s to compile 150,000
+    const u32 size = program.info.vgpr_array_size;
+    if (size == 0 || VgprArrayReduction() < 2) {
+        return false;
+    }
+    Slots written;
+    const auto for_accesses = [&](auto&& func) {
+        for (IR::Block* const block : program.blocks) {
+            for (IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() == IR::Opcode::ReadVgprArray ||
+                    inst.GetOpcode() == IR::Opcode::WriteVgprArray) {
+                    func(*block, inst, inst.GetOpcode() == IR::Opcode::WriteVgprArray);
+                }
+            }
+        }
+    };
+    for_accesses([&](IR::Block&, IR::Inst& inst, bool write) {
+        if (write) {
+            written |= FindAccess(inst.Arg(0), size).slots;
+        }
+    });
+    written.reset(size - 1); // the spare slot, only for writes out of range
+    size_t selects = 0;
+    for_accesses([&](IR::Block&, IR::Inst& inst, bool) {
+        if (!inst.Arg(0).IsImmediate()) {
+            selects += FindAccess(inst.Arg(0), size).slots.count();
+        }
+    });
+    if (selects > Budget) {
+        return false;
+    }
+    const u32 first_reg = program.next_reg_index;
+    program.next_reg_index += size;
+    const auto reg = [&](u32 slot) { return IR::VirtualReg{first_reg + slot, IR::Type::U32}; };
+    {
+        // A program can read a register it has not filled yet. The array held zeros there; left
+        // undefined, the driver may use any value, and the ground around a golf hole turned black.
+        IR::Block& entry = *program.blocks.front();
+        IR::IREmitter ir{entry, entry.begin()};
+        for (u32 slot = 0; slot < size; ++slot) {
+            if (written.test(slot)) {
+                ir.SetVirtualReg(reg(slot), ir.Imm32(0u));
+            }
+        }
+    }
+    const IR::Block* bits_block = nullptr;
+    std::map<std::pair<const IR::Inst*, u32>, IR::U1> bits; ///< of the current block
+    for_accesses([&](IR::Block& block, IR::Inst& inst, bool write) {
+        const Access access = FindAccess(inst.Arg(0), size);
+        IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+        if (std::exchange(bits_block, &block) != &block) {
+            bits.clear();
+        }
+        if (write) {
+            const IR::Value value = inst.Arg(1);
+            for (u32 slot = 0; slot < size; ++slot) {
+                if (!access.slots.test(slot) || !written.test(slot)) {
+                    continue;
+                }
+                ir.SetVirtualReg(
+                    reg(slot),
+                    inst.Arg(0).IsImmediate()
+                        ? value
+                        : IR::Value{ir.Select(ir.IEqual(IR::U32{inst.Arg(0)}, ir.Imm32(slot)),
+                                              IR::U32{value},
+                                              IR::U32{ir.GetVirtualReg(reg(slot))})});
+            }
+            inst.Invalidate();
+            return;
+        }
+        // One that nothing writes reads as zero, not as one of the others.
+        const auto read = [&](u32 slot) {
+            return written.test(slot) ? IR::U32{ir.GetVirtualReg(reg(slot))} : ir.Imm32(0u);
+        };
+        // Halves by the highest bit in which the candidates differ, down to single registers.
+        const auto pick = [&](auto&& self, std::span<const u32> among) -> IR::U32 {
+            if (among.size() == 1) {
+                return read(among[0] + access.first);
+            }
+            const u32 bit = std::bit_floor(among.front() ^ among.back());
+            const auto middle = std::ranges::find_if(among, [&](u32 v) { return (v & bit) != 0; });
+            const size_t below = size_t(middle - among.begin());
+            const IR::U32 low = self(self, among.first(below));
+            const IR::U32 high = self(self, among.subspan(below));
+            if (low.IsImmediate() && high.IsImmediate()) {
+                return low; // both zero
+            }
+            auto& cond = bits[{access.value.Inst(), bit}];
+            if (cond.IsEmpty()) {
+                cond = ir.INotEqual(ir.BitwiseAnd(IR::U32{access.value}, ir.Imm32(bit)),
+                                    ir.Imm32(0u));
+            }
+            return IR::U32{ir.Select(cond, high, low)};
+        };
+        std::vector<u32> among;
+        for (u32 slot = access.first; slot < size - 1; ++slot) { // the spare slot is never read
+            if (access.slots.test(slot)) {
+                among.push_back(slot - access.first);
+            }
+        }
+        IR::U32 value = ir.Imm32(0u);
+        if (inst.Arg(0).IsImmediate()) {
+            value = read(inst.Arg(0).U32());
+        } else if (!among.empty()) {
+            value = pick(pick, among);
+        }
+        inst.ReplaceUsesWithAndRemove(value);
+    });
+    program.info.vgpr_array_size = 0;
+    return true;
+}
+
+// resogun: with write-through (VgprArrayPass) every write to a register in the range also goes to
+// the array, and most of those registers are reused before a relative read can see them. The driver
+// keeps such writes: its array lives in memory, and the two large ground shaders took five times
+// the GPU time of ones without it. This removes the writes no read can reach, by the usual
+// backward liveness over the structured program, one bit per slot.
+void VgprArrayDeadWritePass(IR::Program& program) {
+    const u32 size = program.info.vgpr_array_size;
+    if (size == 0 || VgprArrayReduction() < 1) {
+        return;
+    }
+    const auto walk = [size](IR::Block& block, Slots live, bool remove) {
+        auto& list = block.Instructions();
+        for (auto it = list.rbegin(); it != list.rend(); ++it) {
+            IR::Inst& inst = *it;
+            if (inst.GetOpcode() == IR::Opcode::ReadVgprArray) {
+                live |= FindAccess(inst.Arg(0), size).slots;
+            } else if (inst.GetOpcode() == IR::Opcode::WriteVgprArray &&
+                       inst.Arg(0).IsImmediate()) {
+                const u32 slot = inst.Arg(0).U32();
+                if (remove && !live.test(slot)) {
+                    inst.Invalidate();
+                }
+                live.reset(slot);
+            }
+        }
+        return live;
+    };
+    const auto live_out = [](const IR::Block& block, const auto& live_in) {
+        Slots live;
+        for (const IR::Block* const next : block.ImmSuccessors()) {
+            if (const auto it = live_in.find(next); it != live_in.end()) {
+                live |= it->second;
+            }
+        }
+        return live;
+    };
+    std::unordered_map<const IR::Block*, Slots> live_in;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (IR::Block* const block : program.post_order_blocks) {
+            const Slots live = walk(*block, live_out(*block, live_in), false);
+            Slots& known = live_in[block];
+            changed |= live != known;
+            known = live;
+        }
+    }
+    for (IR::Block* const block : program.post_order_blocks) {
+        walk(*block, live_out(*block, live_in), true);
     }
 }
 

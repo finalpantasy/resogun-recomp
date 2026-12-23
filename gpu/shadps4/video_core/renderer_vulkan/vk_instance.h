@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <span>
 #include <unordered_map>
 
@@ -189,6 +190,18 @@ public:
     /// VK_EXT_extended_dynamic_state3 is supported.
     bool IsDynamicColorWriteMaskSupported() const {
         return dynamic_state_3 && dynamic_state_3_features.extendedDynamicState3ColorWriteMask;
+    }
+
+    /// resogun: depth clipping is set per draw instead of per pipeline. With pipeline libraries
+    /// only: every pipeline made without them keeps the state (and the saved form) it had.
+    /// RESOGUN_DYNAMIC_DEPTH_CLIP=0 turns it off.
+    bool IsDynamicDepthClipUsed() const {
+        static const bool allowed = [] {
+            const char* env = std::getenv("RESOGUN_DYNAMIC_DEPTH_CLIP");
+            return !env || *env != '0';
+        }();
+        return allowed && dynamic_state_3 && dynamic_state_3_features.extendedDynamicState3DepthClipEnable &&
+               depth_clip_enable && IsGraphicsPipelineLibraryEnabled();
     }
 
     /// resogun: whether graphics pipelines are built from fast-linked pipeline libraries

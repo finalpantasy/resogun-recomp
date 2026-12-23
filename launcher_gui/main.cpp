@@ -5,7 +5,8 @@
 //     data\dump\                      the base game and update 1.17 merged, when given apart
 //     data\save\settings.ini          the game's settings (the Display page edits them)
 //     data\textures\dump, png, pack   textures collected while playing, and the HD pack built from them
-//     data\logs\launcher.log          what the jobs printed
+//     data\logs\launcher.log          what the jobs printed (each line with its time, as in the other logs)
+//     data\logs\server.log, relay.log  the server's and the relay tunnel's output; .1 to .4: the starts before
 // Pages: Play, Display, Saves, HD textures (collect, upscale with tools\realesrgan through
 // tools\python and tools\scripts\texture_pack.py, use), Online (host the title server in
 // tools\server or join a friend's), Game files (pick the dump, merge, prepare).
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cctype>
 #include <ctime>
@@ -30,7 +32,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -39,6 +43,7 @@
 #include "update_logic.h"
 #include "online_logic.h"
 #include "../src/invite_code.h"
+#include "../src/log_lines.h"
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wall"
@@ -65,10 +70,10 @@ constexpr wchar_t kReleaseApi[] = L"https://api.github.com/repos/finalpantasy/ev
 enum : UINT { WM_JOB_LINE = WM_APP + 1, WM_JOB_PROGRESS, WM_JOB_DONE, WM_GAME_EXIT, WM_SERVER_STATE,
               WM_UPDATE_FOUND, WM_UPDATE_STATUS, WM_UPDATE_PROGRESS, WM_UPDATE_READY };
 enum Id : int {
-    ID_TABS = 100, ID_PLAY, ID_OPEN_FOLDER, ID_OPEN_LOGS, ID_STATUS,
+    ID_TABS = 100, ID_PLAY, ID_OPEN_FOLDER, ID_OPEN_LOGS, ID_LOGGING, ID_STATUS,
     ID_BASE, ID_BASE_BROWSE, ID_UPDATE, ID_UPDATE_BROWSE, ID_DLC, ID_DLC_BROWSE, ID_SETUP, ID_SETUP_PROGRESS, ID_SETUP_STATUS,
     ID_WINDOW, ID_SIZE, ID_RENDER, ID_SIXTY, ID_SMAA, ID_SHARPEN, ID_VSYNC, ID_HDR, ID_INTRO, ID_MISSFLASH,
-    ID_MONITOR, ID_PRO, ID_LOWGFX, ID_SHARPNESS, ID_ANISO, ID_LOD, ID_FRAMEGEN, ID_VOLUME, ID_SPEAKERS, ID_TITLE_BACK,
+    ID_MONITOR, ID_PRO, ID_LOWGFX, ID_SHARPNESS, ID_ANISO, ID_LOD, ID_FRAMEGEN, ID_POPIN, ID_PREPARE, ID_LOWLAT, ID_VOLUME, ID_SPEAKERS, ID_TITLE_BACK,
     ID_DEADZONE, ID_OUTER, ID_TRIGGER, ID_RUMBLE, ID_SWAP, ID_OPEN_SETTINGS, ID_DISPLAY_NOTE, ID_GRAPHICS_NOTE,
     ID_CHECK_UPDATES, ID_CHECK_NOW, ID_VERSION,
     ID_COLLECT, ID_TEX_COUNT, ID_SCALE, ID_BUILD, ID_TEX_PROGRESS, ID_TEX_STATUS, ID_USE_PACK,
@@ -159,6 +164,11 @@ struct Ini {
 };
 Ini settings;
 
+bool setting_on(const char* key, bool fallback);
+// settings.ini logging (Keep logs on the Play page), on unless 0. Off: the logs of jobs, the server and
+// the relay tunnel stay only when something went wrong; the game sees to its own (src/launcher.c).
+std::atomic<bool> keep_logs{true};
+
 void load_settings() {
     std::error_code ec;
     if (!fs::exists(ini_path, ec)) {
@@ -167,6 +177,7 @@ void load_settings() {
             if (fs::exists(example, ec)) { fs::copy_file(example, ini_path, ec); break; }
     }
     settings.load(ini_path);
+    keep_logs = setting_on("logging", true);
 }
 void set_setting(const char* key, const std::string& value) {
     settings.load(ini_path); // the game may have saved its Display Settings since
@@ -254,7 +265,92 @@ void refresh_online();
 
 HWND window;
 std::atomic<bool> busy{false};
-std::ofstream job_log;
+
+// launcher.log: what the jobs printed, each line with its time. With logging off the lines wait here and
+// are written only when the job failed.
+class JobLog {
+public:
+    void line(const std::string& text) {
+        char time[GOLF_LOG_TIME];
+        golf_log_time(time);
+        std::lock_guard<std::mutex> hold(lock);
+        waiting += time + text + "\n";
+        if (keep_logs) write();
+    }
+    void end(bool ok) {
+        std::lock_guard<std::mutex> hold(lock);
+        if (keep_logs || !ok) write();
+        waiting.clear();
+    }
+
+private:
+    void write() {
+        std::error_code ec;
+        fs::create_directories(logs, ec);
+        if (!file.is_open()) file.open(logs / L"launcher.log", std::ios::app | std::ios::binary);
+        file << waiting << std::flush;
+        waiting.clear();
+    }
+    std::mutex lock;
+    std::string waiting;
+    std::ofstream file;
+} job_log;
+
+// The log of a helper process (the server, the relay tunnel): it prints into a pipe, and a thread writes
+// each line with its time until the helper ends.
+struct HelperLog {
+    fs::path path;
+    std::shared_future<void> written;
+};
+
+// The end of the pipe to start the helper with (close it once it runs); null when the log cannot be
+// written. The logs of the last starts stay beside the new one: server.1.log is the newest of them.
+HANDLE open_helper_log(HelperLog& log, const fs::path& path) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    const auto older = [&](int n) {
+        return n ? path.parent_path() / (path.stem().wstring() + L"." + std::to_wstring(n) + path.extension().wstring()) : path;
+    };
+    if (fs::exists(path, ec))
+        for (int n = 4; n > 0; --n) fs::rename(older(n - 1), older(n), ec);
+    FILE* file = _wfopen(path.c_str(), L"wN"); // N: other helpers do not inherit it
+    if (!file) return nullptr;
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE read = nullptr, write = nullptr;
+    if (!CreatePipe(&read, &write, &sa, 1 << 16)) { fclose(file); return nullptr; }
+    SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+    auto done = std::make_shared<std::promise<void>>();
+    log = {path, done->get_future().share()};
+    std::thread([read, file, done] {
+        GolfLog out{file, 0};
+        char chunk[4096];
+        DWORD got;
+        while (ReadFile(read, chunk, sizeof chunk, &got, nullptr)) golf_log_write(&out, chunk, got);
+        golf_log_end(&out);
+        fclose(file);
+        CloseHandle(read);
+        done->set_value();
+    }).detach();
+    return write;
+}
+
+// Waits until all a helper that ended had printed is in its log.
+void wait_helper_log(const HelperLog& log) {
+    if (log.written.valid()) log.written.wait_for(std::chrono::seconds(2));
+}
+// The helper ended: with logging off its log goes too, unless something went wrong.
+void close_helper_log(HelperLog& log, bool failed) {
+    if (!log.written.valid()) return;
+    wait_helper_log(log);
+    log.written = {};
+    std::error_code ec;
+    if (!keep_logs && !failed) fs::remove(log.path, ec);
+}
+// A helper that ended by itself, and not as it should.
+bool helper_failed(HANDLE process) {
+    DWORD code = 0;
+    return WaitForSingleObject(process, 0) == WAIT_OBJECT_0 && GetExitCodeProcess(process, &code) && code;
+}
 
 void post_line(const std::wstring& line) {
     PostMessageW(window, WM_JOB_LINE, 0, (LPARAM)new std::wstring(line));
@@ -299,7 +395,7 @@ int run_tool(const std::vector<std::wstring>& argv, const std::function<void(con
     si.hStdOutput = si.hStdError = write;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     PROCESS_INFORMATION pi{};
-    job_log << "> " << utf8(command) << "\n";
+    job_log.line("> " + utf8(command));
     BOOL ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
                              CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, root.c_str(), &si, &pi);
     CloseHandle(write);
@@ -313,13 +409,12 @@ int run_tool(const std::vector<std::wstring>& argv, const std::function<void(con
         while ((end = pending.find('\n')) != std::string::npos) {
             std::string line = pending.substr(0, end);
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.rfind("progress ", 0) != 0) job_log << line << "\n";
+            if (line.rfind("progress ", 0) != 0) job_log.line(line);
             on_line(line);
             pending.erase(0, end + 1);
         }
     }
-    if (!pending.empty()) { job_log << pending << "\n"; on_line(pending); }
-    job_log.flush();
+    if (!pending.empty()) { job_log.line(pending); on_line(pending); }
     CloseHandle(read);
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
@@ -331,12 +426,13 @@ int run_tool(const std::vector<std::wstring>& argv, const std::function<void(con
 
 void start_job(std::function<bool()> body) {
     if (busy.exchange(true)) return;
-    std::error_code ec;
-    fs::create_directories(logs, ec);
-    if (!job_log.is_open()) job_log.open(logs / L"launcher.log", std::ios::app | std::ios::binary);
     std::thread([body] {
         bool ok = false;
-        try { ok = body(); } catch (const std::exception& e) { post_line(L"Error: " + wide(e.what())); }
+        try { ok = body(); } catch (const std::exception& e) {
+            job_log.line(std::string("Error: ") + e.what());
+            post_line(L"Error: " + wide(e.what()));
+        }
+        job_log.end(ok);
         PostMessageW(window, WM_JOB_DONE, ok, 0);
     }).detach();
 }
@@ -734,6 +830,7 @@ const char* const kDefaultPort = "48765";
 constexpr unsigned short kLanDiscoveryPort = 48765;
 constexpr UINT_PTR kOnlineTimer = 7;
 HANDLE server_process = nullptr, server_job = nullptr;
+HelperLog server_log, tunnel_log;
 // What the running server was started for: loopback only (the collab cups of an offline Play) or
 // hosting, and its collab_items cup mode ("" when none).
 bool server_loopback = false;
@@ -846,6 +943,7 @@ struct HostStatus {
     std::wstring internet, internet_code, note, portmap;
     std::wstring invite, public_note, relay_code, relay_state, relay_note; // hosting.py: invite=, public=, relay=
     std::vector<std::pair<std::wstring, std::wstring>> local; // (address, code)
+    std::wstring vpn, vpn_code; // the first of them that host.py calls a VPN's (Tailscale)
 };
 HostStatus host_status() {
     HostStatus s;
@@ -870,6 +968,7 @@ HostStatus host_status() {
             const std::wstring address = wide(value.substr(0, space)), code = wide(value.substr(space + 1));
             if (key == "internet") { s.internet = address; s.internet_code = code; }
             else s.local.push_back({address, code});
+            if (key == "vpn" && s.vpn.empty()) { s.vpn = address; s.vpn_code = code; }
         }
     }
     return s;
@@ -886,11 +985,13 @@ std::wstring main_invite_code(const HostStatus& s) {
 // Asks host.py to stop (it closes the router port on the way out), then ends it.
 void stop_server() {
     if (server_process) {
+        const bool failed = helper_failed(server_process);
         std::ofstream(data / L"server" / L"stop").put('1');
         if (WaitForSingleObject(server_process, 4000) == WAIT_TIMEOUT) TerminateProcess(server_process, 0);
         WaitForSingleObject(server_process, 5000);
         CloseHandle(server_process);
         server_process = nullptr;
+        close_helper_log(server_log, failed);
     }
     server_ready = false;
     KillTimer(window, kOnlineTimer);
@@ -935,8 +1036,10 @@ bool start_server(std::wstring& error, bool loopback = false) {
                    crypto = tools / L"server" / L"libcrypto-4-x64.dll";
     std::error_code ec;
     // Images set up by v0.1.3 and earlier lack eboot.elf: the runtime writes it on its next start.
-    if (!p.image.empty() && !fs::exists(eboot, ec))
-        run_tool({runtime_exe.wstring(), L"--data-dir", data.wstring(), L"--prepare-only", L"--console"}, [](const std::string&) {});
+    if (!p.image.empty() && !fs::exists(eboot, ec)) {
+        const int code = run_tool({runtime_exe.wstring(), L"--data-dir", data.wstring(), L"--prepare-only", L"--console"}, [](const std::string&) {});
+        if (!busy) job_log.end(!code);
+    }
     p = saved_paths();
     const fs::path ready = data / L"game" / p.image / L"eboot.elf";
     if (p.image.empty() || !fs::exists(ready, ec)) { error = L"Set up the game files first (Game files page)."; return false; }
@@ -944,7 +1047,6 @@ bool start_server(std::wstring& error, bool loopback = false) {
         error = L"The server files in tools\\ are missing. Reinstall the game.";
         return false;
     }
-    fs::create_directories(logs, ec);
     fs::create_directories(data / L"server", ec);
     fs::remove(data / L"server" / L"online.txt", ec);
     const std::wstring port = wide(online_port());
@@ -962,11 +1064,9 @@ bool start_server(std::wstring& error, bool loopback = false) {
                    quote(wide(GOLF_LAUNCHER_VERSION));
     if (!loopback && !relay_url().empty()) command += L" --relay " + quote(wide(relay_url()));
     if (!cup_mode().empty()) command += L" --collab-cups " + wide(cup_mode());
-    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     const fs::path log = logs / L"server.log";
-    HANDLE out = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
-                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (out == INVALID_HANDLE_VALUE) { error = L"Cannot write " + log.wstring(); return false; }
+    HANDLE out = open_helper_log(server_log, log);
+    if (!out) { error = L"Cannot write " + log.wstring(); return false; }
     STARTUPINFOW si{sizeof si};
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = si.hStdError = out;
@@ -975,7 +1075,7 @@ bool start_server(std::wstring& error, bool loopback = false) {
     BOOL ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
                              CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, nullptr, root.c_str(), &si, &pi);
     CloseHandle(out);
-    if (!ok) { error = L"Cannot start the server (" + python.wstring() + L")."; return false; }
+    if (!ok) { close_helper_log(server_log, false); error = L"Cannot start the server (" + python.wstring() + L")."; return false; }
     if (helper_job()) AssignProcessToJobObject(server_job, pi.hProcess);
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
@@ -997,10 +1097,12 @@ bool start_server(std::wstring& error, bool loopback = false) {
     return true;
 }
 
-// The text a host sends to friends.
-std::wstring invite_text(const std::wstring& code) {
-    return L"Join my Everybody's Golf game: in the launcher's Online tab, paste " + code +
-           L" into Join, press Play, then pick Online > Open Course.";
+// The text a host sends to friends, with the VPN's code too while its adapter is up.
+std::wstring invite_text(const HostStatus& s) {
+    std::wstring vpn_code, vpn_name;
+    for (const LocalAddress& a : local_addresses())
+        if (!s.vpn.empty() && a.address == s.vpn) { vpn_code = s.vpn_code; vpn_name = a.adapter; }
+    return wide(GolfOnline::InviteText(utf8(main_invite_code(s)), utf8(vpn_code), utf8(vpn_name)));
 }
 void copy_text(const std::wstring& text) {
     if (!OpenClipboard(window)) return;
@@ -1127,13 +1229,15 @@ void find_public_games() {
     }).detach();
 }
 
-void stop_tunnel() {
+void stop_tunnel(bool failed = false) {
     if (!tunnel_process) return;
+    failed = failed || helper_failed(tunnel_process);
     std::ofstream(data / L"server" / L"tunnel-stop").put('1');
     if (WaitForSingleObject(tunnel_process, 2000) == WAIT_TIMEOUT) TerminateProcess(tunnel_process, 0);
     WaitForSingleObject(tunnel_process, 3000);
     CloseHandle(tunnel_process);
     tunnel_process = nullptr;
+    close_helper_log(tunnel_log, failed);
 }
 
 // A relay code's joiner: tools\server\relay_tunnel.py join listens on 127.0.0.1:48764 and carries
@@ -1145,15 +1249,12 @@ bool start_tunnel(const std::string& code, std::wstring& error) {
                    tunnel = tools / L"server" / L"relay_tunnel.py", log = logs / L"relay.log";
     std::error_code ec;
     if (!fs::exists(python, ec) || !fs::exists(tunnel, ec)) { error = L"The relay files in tools\\ are missing. Reinstall the game."; return false; }
-    fs::create_directories(logs, ec);
     fs::create_directories(data / L"server", ec);
     std::wstring command = quote(python.wstring()) + L" -I " + quote(tunnel.wstring()) + L" join --relay " +
                            quote(wide(relay_url())) + L" --code " + quote(wide(code)) + L" --listen 127.0.0.1:" +
                            wide(kTunnelPort) + L" --stop-file " + quote((data / L"server" / L"tunnel-stop").wstring());
-    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    HANDLE out = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
-                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (out == INVALID_HANDLE_VALUE) { error = L"Cannot write " + log.wstring(); return false; }
+    HANDLE out = open_helper_log(tunnel_log, log);
+    if (!out) { error = L"Cannot write " + log.wstring(); return false; }
     STARTUPINFOW si{sizeof si};
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = si.hStdError = out;
@@ -1162,7 +1263,7 @@ bool start_tunnel(const std::string& code, std::wstring& error) {
     BOOL ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
                              CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, nullptr, root.c_str(), &si, &pi);
     CloseHandle(out);
-    if (!ok) { error = L"Cannot start the relay tunnel (" + python.wstring() + L")."; return false; }
+    if (!ok) { close_helper_log(tunnel_log, false); error = L"Cannot start the relay tunnel (" + python.wstring() + L")."; return false; }
     if (helper_job()) AssignProcessToJobObject(server_job, pi.hProcess);
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
@@ -1170,6 +1271,7 @@ bool start_tunnel(const std::string& code, std::wstring& error) {
     // "ready" once it listens; "warning:" or "error:" first when the relay or the host did not answer.
     for (int i = 0; i < 150; ++i) {
         const bool ended = WaitForSingleObject(tunnel_process, 100) != WAIT_TIMEOUT;
+        if (ended) wait_helper_log(tunnel_log);
         std::ifstream f(log, std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         const size_t problem = std::min(text.find("warning: "), text.find("error: "));
@@ -1178,14 +1280,14 @@ bool start_tunnel(const std::string& code, std::wstring& error) {
             why = why.substr(0, why.find_first_of("\r\n"));
             error = L"The relay could not reach your friend's game: " + wide(why) +
                     L". Check that your friend is hosting and that you both use the same relay address.";
-            stop_tunnel();
+            stop_tunnel(true);
             return false;
         }
         if (text.find("ready ") != std::string::npos) return true;
         if (ended) break;
     }
     error = L"The relay tunnel did not start (see logs\\relay.log).";
-    stop_tunnel();
+    stop_tunnel(true);
     return false;
 }
 
@@ -1238,7 +1340,8 @@ void refresh_online() {
             for (const auto& entry : st.local) {
                 auto a = std::find_if(adapters.begin(), adapters.end(), [&](const LocalAddress& x) { return x.address == entry.first; });
                 if (a == adapters.end() || shown == 3) continue;
-                s += L"\r\n  " + entry.second + L"  (" + (a->gateway ? std::wstring(L"home network") : a->adapter) + L")";
+                s += L"\r\n  " + entry.second + L"  (" + (a->gateway ? std::wstring(L"home network") : a->adapter) +
+                     (entry.first == st.vpn && entry.second != code ? L", Copy adds it)" : L")");
                 ++shown;
             }
         }
@@ -1373,9 +1476,9 @@ void online_command(int id, int code) {
         return;
     }
     case ID_INVITE: {
-        const std::wstring invite = main_invite_code(host_status());
-        if (invite.empty()) return;
-        copy_text(invite_text(invite));
+        const HostStatus status = host_status();
+        if (main_invite_code(status).empty()) return;
+        copy_text(invite_text(status));
         SetWindowTextW(controls[ID_INVITE], L"Copied");
         SetTimer(window, kOnlineTimer + 1, 2000, nullptr);
         return;
@@ -2130,6 +2233,10 @@ void load_option_controls() {
     fill_combo(ID_LOD, lod_modes, settings.get("texture_lod_bias") == "auto" || setting_on("texture_lod_bias", false) ? "auto" : "off");
     check(ID_HDR, setting_on("hdr", false));
     check(ID_FRAMEGEN, setting_on("frame_generation", false));
+    check(ID_POPIN, setting_on("shader_pop_in", false));
+    check(ID_PREPARE, setting_on("prepare_shaders", true));
+    check(ID_LOGGING, setting_on("logging", true));
+    check(ID_LOWLAT, setting_on("low_latency", false));
     fill_combo(ID_VOLUME, volumes, settings.get("audio_volume", "100"));
     fill_combo(ID_SPEAKERS, speakers, settings.get("audio_channels", "auto"));
     fill_combo(ID_DEADZONE, deadzones, settings.get("pad_deadzone", "0"));
@@ -2181,6 +2288,10 @@ bool option_command(int id, int code) {
     case ID_LOD: pick("texture_lod_bias", lod_modes); break;
     case ID_HDR: toggle("hdr"); break;
     case ID_FRAMEGEN: toggle("frame_generation"); break;
+    case ID_POPIN: toggle("shader_pop_in"); break;
+    case ID_PREPARE: toggle("prepare_shaders"); break;
+    case ID_LOGGING: toggle("logging"); keep_logs = checked(ID_LOGGING); break;
+    case ID_LOWLAT: toggle("low_latency"); break;
     case ID_VOLUME: pick("audio_volume", volumes); break;
     case ID_SPEAKERS: pick("audio_channels", speakers); break;
     case ID_DEADZONE: pick("pad_deadzone", deadzones); break;
@@ -2216,6 +2327,9 @@ void create_controls() {
     add(PagePlay, L"BUTTON", L"Play", BS_DEFPUSHBUTTON | WS_TABSTOP, 30, 260, 200, 60, ID_PLAY, big_font);
     add(PagePlay, L"BUTTON", L"Open install folder", BS_PUSHBUTTON | WS_TABSTOP, 30, 370, 170, 30, ID_OPEN_FOLDER);
     add(PagePlay, L"BUTTON", L"Open logs", BS_PUSHBUTTON | WS_TABSTOP, 210, 370, 120, 30, ID_OPEN_LOGS);
+    // settings.ini logging (src/launcher.c logging_on, and keep_logs here).
+    add(PagePlay, L"BUTTON", L"Keep logs (off: only after a crash or an error)", BS_AUTOCHECKBOX | WS_TABSTOP, 345, 374, 335, 22,
+        ID_LOGGING);
     add(PagePlay, L"BUTTON", L"Check for updates when the launcher starts", BS_AUTOCHECKBOX | WS_TABSTOP, 300, 262, 360, 22,
         ID_CHECK_UPDATES);
     add(PagePlay, L"BUTTON", L"Check now", BS_PUSHBUTTON | WS_TABSTOP, 300, 290, 110, 28, ID_CHECK_NOW);
@@ -2285,11 +2399,14 @@ void create_controls() {
     row(PageDisplay, L"VSync", 254, ID_VSYNC);
     // settings.ini miss_shot_flash: the game's inverted full-screen flash on a missed swing (gpu/shim/resogun_miss_flash.h).
     row(PageDisplay, L"Miss-shot flash", 288, ID_MISSFLASH);
-    add(PageDisplay, L"BUTTON", L"60 FPS mode (the game's frame rate priority, held on in every scene)", BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 346, 640, 22, ID_SIXTY);
+    // settings.ini low_latency: a finished frame goes to the display at once, not at the next vblank tick (videoout/driver.cpp).
+    add(PageDisplay, L"BUTTON", L"Low latency (each frame reaches the screen about 15 ms sooner, for snappier controls)",
+        BS_AUTOCHECKBOX | WS_TABSTOP, 30, 316, 640, 22, ID_LOWLAT);
     // settings.ini low_graphics: the preset for weak PCs (gpu/shim/resogun_settings.h LowGraphicsPreset).
-    add(PageDisplay, L"BUTTON", L"Low graphics (for weak PCs)", BS_AUTOCHECKBOX | WS_TABSTOP, 30, 322, 640, 22, ID_LOWGFX);
-    add(PageDisplay, L"STATIC", L"", SS_LEFT, 30, 372, 650, 58, ID_DISPLAY_NOTE);
+    add(PageDisplay, L"BUTTON", L"Low graphics (for weak PCs)", BS_AUTOCHECKBOX | WS_TABSTOP, 30, 339, 640, 22, ID_LOWGFX);
+    add(PageDisplay, L"BUTTON", L"60 FPS mode (the game's frame rate priority, held on in every scene)", BS_AUTOCHECKBOX | WS_TABSTOP,
+        30, 362, 640, 22, ID_SIXTY);
+    add(PageDisplay, L"STATIC", L"", SS_LEFT, 30, 388, 650, 62, ID_DISPLAY_NOTE);
 
     // Graphics
     add(PageGraphics, L"BUTTON", L"Anti-aliasing (SMAA 1x at the render size)", BS_AUTOCHECKBOX | WS_TABSTOP, 30, 50, 640, 22, ID_SMAA);
@@ -2302,13 +2419,21 @@ void create_controls() {
         30, 212, 640, 22, ID_HDR);
     add(PageGraphics, L"BUTTON", L"Frame generation (NVIDIA DLSS, GeForce RTX 40 and 50 series)", BS_AUTOCHECKBOX | WS_TABSTOP,
         30, 240, 640, 22, ID_FRAMEGEN);
+    // settings.ini prepare_shaders: the game's shaders are built once, before the first start (vk_shader_prepare.cpp).
+    add(PageGraphics, L"BUTTON", L"Prepare shaders before the first start (some minutes, once; then smooth play)",
+        BS_AUTOCHECKBOX | WS_TABSTOP, 30, 268, 640, 22, ID_PREPARE);
+    // settings.ini shader_pop_in: draw late instead of pausing for shaders still building (vk_rasterizer.cpp).
+    add(PageGraphics, L"BUTTON", L"Fewer pauses for shaders not prepared (objects may pop in late)", BS_AUTOCHECKBOX | WS_TABSTOP,
+        30, 296, 640, 22, ID_POPIN);
     add(PageGraphics, L"STATIC",
         L"SMAA smooths jagged edges; off keeps the game's own look. Anisotropic filtering keeps fairways and greens sharp "
         L"at a slant. High-res texture detail picks sharper texture levels above 1080 lines and can add a little shimmer. "
         L"Frame generation adds a generated frame between each two of the game's, for up to twice the frames on a high "
         L"refresh rate display; fast-moving objects can smear. HDR and turning frame generation on apply at the next "
-        L"start; the rest also change in the game's Display Settings (F10).",
-        SS_LEFT, 30, 272, 650, 110, ID_GRAPHICS_NOTE);
+        L"start; the rest also change in the game's Display Settings (F10). Preparing builds the game's shaders before "
+        L"the first start and after a graphics driver update. A shader that was not prepared makes the game pause the "
+        L"first time it is drawn; Fewer pauses draws those objects late instead. Both apply at the next start.",
+        SS_LEFT, 30, 324, 650, 126, ID_GRAPHICS_NOTE);
 
     // Sound & controls
     row(PageControls, L"Master volume", 50, ID_VOLUME);
@@ -2405,7 +2530,9 @@ void on_command(int id, int code) {
     switch (id) {
     case ID_PLAY: play(); break;
     case ID_OPEN_FOLDER: folder(root); break;
-    case ID_OPEN_LOGS: fs::create_directories(logs, ec); folder(logs); break;
+    case ID_OPEN_LOGS: // the launcher's and the server's, and the game's own (src/launcher.c)
+        for (const fs::path& path : {logs, data / L"log"}) { fs::create_directories(path, ec); folder(path); }
+        break;
     case ID_BASE_BROWSE: case ID_UPDATE_BROWSE: case ID_DLC_BROWSE: {
         std::wstring picked = browse_folder(id == ID_BASE_BROWSE ? L"Game dump (eboot.bin, sce_sys)" : id == ID_UPDATE_BROWSE ? L"Update 1.17" : L"DLC folder");
         if (!picked.empty()) SetWindowTextW(controls[id - 1], picked.c_str());
@@ -2769,7 +2896,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpfnWndProc = update_proc;
     wc.lpszClassName = L"EverybodysGolfUpdate";
     RegisterClassExW(&wc);
-    RECT r{0, 0, px(700), px(430 + kPageTop + 6)};
+    RECT r{0, 0, px(700), px(450 + kPageTop + 6)};
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     AdjustWindowRect(&r, style, FALSE);
     window = CreateWindowExW(0, L"EverybodysGolfLauncher", kTitle, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,

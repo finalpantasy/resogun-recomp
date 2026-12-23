@@ -35,7 +35,13 @@
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_wait_diagnostics.h"
+
+// resogun: src/runtime_press.c, src/runtime_golf.c
+extern "C" uint64_t runtime_press_now(void);
+extern "C" int runtime_press_shown(unsigned id, uint64_t us, int players, char* line, size_t size);
+extern "C" int runtime_golf_players(void);
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
@@ -104,6 +110,15 @@ static void StatsPrintf(FILE* file, const char* format, ...) {
         queue.emplace_back(file, std::move(text));
     }
     queue_cv.notify_one();
+}
+
+// resogun: after each of the game's pictures went to the display: the log line of a button press it
+// answers (src/runtime_press.c), with the setting that changes that time most.
+static void PressShown(u32 press) {
+    char line[320];
+    if (runtime_press_shown(press, runtime_press_now(), press ? runtime_golf_players() : 0, line, sizeof(line))) {
+        StatsPrintf(stdout, "%s; Low latency %s\n", line, ResogunSettings::Get().low_latency ? "on" : "off");
+    }
 }
 
 constexpr static bool Is32BppPixelFormat(PixelFormat format) {
@@ -370,10 +385,13 @@ void VideoOutDriver::Flip(const Request& req) {
     g_resogun_flip_start_ns.store(resogun_mono_ns(), std::memory_order_relaxed);
     g_resogun_flips_shown.fetch_add(1, std::memory_order_relaxed);
     // Update HDR status before presenting, then present the frame (resogun: on the swap thread).
-    RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr] {
-        presenter->SetHDR(hdr);
-        presenter->Present(frame);
-    });
+    if (!req.presented) {
+        RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr, press = req.press] {
+            presenter->SetHDR(hdr);
+            presenter->Present(frame);
+            PressShown(press);
+        });
+    }
     Vulkan::FrameCapture::OnFlip(req.index >= 0 ? req.port->buffer_slots[req.index].address_left
                                                 : 0);
 
@@ -631,7 +649,8 @@ void VideoOutDriver::Flip(const Request& req) {
                         "%.0f draws/frame, idle %.1f%%; blocked: recorder %.1f%% (submissions %.1f%%, "
                         "large pushes %.1f%%), host copies "
                         "%.1f%% (%.0f/frame), copy threads %.1f%%, GPU ticks %.1f%%; "
-                        "recorder pipeline waits %llu (%llu run there), %.1f ms\n",
+                        "recorder pipeline waits %llu (%llu run there), %.1f ms; "
+                        "%llu draws left out while building\n",
                         frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
                         compile_ns / 1e6, capture_ms, async_ms, wait_ms, snapshot_ms, guest_wait_ms,
                         pending_draws, build_waits, build_wait_ms, fresh_waits, fresh_wait_ms,
@@ -650,9 +669,25 @@ void VideoOutDriver::Flip(const Request& req) {
                         ResogunStats::tick_wait_ns.exchange(0) / (window * 1e7),
                         static_cast<unsigned long long>(ResogunStats::handle_waits.exchange(0)),
                         static_cast<unsigned long long>(ResogunStats::handle_runs.exchange(0)),
-                        ResogunStats::handle_wait_ns.exchange(0) / 1e6);
+                        ResogunStats::handle_wait_ns.exchange(0) / 1e6,
+                        static_cast<unsigned long long>(ResogunStats::handle_skips.exchange(0)));
             presenter->GetRasterizer().GetPipelineCache().ReportCompilerStats();
             Vulkan::WaitDiagnostics::Report();
+            // resogun: RESOGUN_BUILD_LOG=1: every frame over 25 ms (the Stall lines stop at 10).
+            if (Vulkan::BuildLogEnabled()) {
+                std::string slow;
+                double total = 0;
+                for (const double ms : intervals) {
+                    total += ms;
+                    if (ms > 25.0) {
+                        char text[24];
+                        std::snprintf(text, sizeof(text), " %.1f", ms);
+                        slow += text;
+                    }
+                }
+                StatsPrintf(stdout, "Slow frames: at %.2f s, %zu frames in %.1f ms:%s\n",
+                            Vulkan::BuildLogSeconds(), intervals.size(), total, slow.c_str());
+            }
             // Frame pacing: spread of the guest flip intervals (judder that the mean hides).
             if (intervals.size() > 2) {
                 std::vector<double> sorted = intervals;
@@ -761,7 +796,7 @@ void VideoOutDriver::DrawLastFrame() {
 }
 
 bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
-                                bool is_eop /*= false*/) {
+                                bool is_eop /*= false*/, u32 press /*= 0*/) {
     {
         std::unique_lock lock{port->port_mutex};
         if (index != -1 && port->flip_status.flip_pending_num > 16) {
@@ -780,16 +815,16 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
     if (!is_eop) {
         // Non EOP flips can arrive from any thread so ask GPU thread to perform them
         liverpool->SendCommand(
-            [=, this]() { SubmitFlipInternal(port, index, flip_arg, is_eop, submit_ns); });
+            [=, this]() { SubmitFlipInternal(port, index, flip_arg, is_eop, submit_ns, press); });
     } else {
-        SubmitFlipInternal(port, index, flip_arg, is_eop, submit_ns);
+        SubmitFlipInternal(port, index, flip_arg, is_eop, submit_ns, press);
     }
 
     return true;
 }
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop,
-                                       s64 submit_ns) {
+                                       s64 submit_ns, u32 press) {
     Vulkan::Frame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
@@ -800,8 +835,16 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
         frame = presenter->PrepareFrame(group, buffer.address_left);
     }
 
+    // resogun: Low latency (settings.ini low_latency, RESOGUN_EARLY_PRESENT=1) hands a frame to the presenter as soon as it is queued
+    // when no other flip waits, instead of at the next vblank tick: the frame then reaches the
+    // display one refresh sooner (queued frames waited ~16 ms at 60 Hz, almost a whole period,
+    // because the game queues right after the tick that released it). The guest still sees the
+    // flip at the tick (Flip: status, events, labels), so its pacing and speed do not change.
+    const bool early_present = ResogunSettings::Get().low_latency.load(std::memory_order_relaxed);
+    bool presented = false;
     {
         std::scoped_lock lock{mutex};
+        presented = early_present && requests.empty();
         requests.push({
             .frame = frame,
             .port = port,
@@ -810,6 +853,16 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             .eop = is_eop,
             .submit_ns = submit_ns,
             .queued_ns = std::chrono::steady_clock::now().time_since_epoch().count(),
+            .presented = presented,
+            .press = press,
+        });
+    }
+    // On the thread that queues every flip (the GPU thread), so presents keep their order.
+    if (presented) {
+        RunPresenter([this, frame, hdr = port->is_hdr, press] {
+            presenter->SetHDR(hdr);
+            presenter->Present(frame);
+            PressShown(press);
         });
     }
 }
@@ -853,12 +906,22 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // 0.5 ms spread, so the guest's frame times wavered; locked, the spread is 0.04 ms and the
     // phase stays within 0.1 ms of the refresh. A display at another rate than the vblank, or
     // a wait that fails or returns at once (minimized), keeps the timer. RESOGUN_VBLANK_TIMER=1
-    // always uses it (measurements).
+    // always uses it (measurements). A display at a whole multiple of the vblank (240 Hz at 60)
+    // ticks on every Nth refresh: on the timer the flips drifted ~0.08 ms/s through its 4.2 ms
+    // refreshes, so once a minute a frame waited a refresh more or less (a judder).
     const bool follow_display_at_start = !EmulatorSettingsImpl::Flag("RESOGUN_VBLANK_TIMER", false) &&
                                     std::getenv("RESOGUN_VBLANK_HZ") == nullptr;
-    bool follow_display = follow_display_at_start && std::abs(ResogunWindowRefreshRate() - vblank_hz) < 0.5;
+    const double display_hz = ResogunWindowRefreshRate();
+    const int refreshes = EmulatorSettingsImpl::DisplayMultiple(display_hz, vblank_hz);
+    bool follow_display = follow_display_at_start && refreshes > 0;
+    if (follow_display && refreshes > 1) {
+        std::printf("VideoOut: vblank on every %d refreshes of the %.2f Hz display\n", refreshes, display_hz);
+    }
     bool on_display = false;
     auto last_tick = std::chrono::steady_clock::now();
+    // Ticks that came over a quarter period late, counted per 240 ticks: a display that does not
+    // keep its rate (variable refresh following our flips) goes back to the timer.
+    int late_ticks = 0, counted_ticks = 0;
 
     while (!token.stop_requested()) {
         if (const int hz = int(EmulatorSettings.GetVblankFrequency()); hz != vblank_hz) {
@@ -874,8 +937,26 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         }
         bool display_tick = follow_display && ResogunSettings::Get().vsync &&
                             ResogunWaitForVblank();
+        // At N refreshes a vblank, the refresh that ends the period (within half a refresh).
+        for (int i = 1; display_tick && i < refreshes &&
+                        std::chrono::steady_clock::now() - last_tick <
+                            vblank_period - vblank_period / (2 * refreshes);
+             ++i) {
+            display_tick = ResogunWaitForVblank();
+        }
         if (display_tick && std::chrono::steady_clock::now() - last_tick < vblank_period / 2) {
             display_tick = false; // no refresh to wait for: the timer keeps the rate
+        }
+        if (display_tick && refreshes > 1) {
+            late_ticks += std::chrono::steady_clock::now() - last_tick > vblank_period * 5 / 4;
+            if (++counted_ticks == 240) {
+                if (late_ticks > 24) {
+                    follow_display = false;
+                    std::printf("VideoOut: %d of 240 vblanks late on the display's refreshes; "
+                                "the timer from here on\n", late_ticks);
+                }
+                late_ticks = counted_ticks = 0;
+            }
         }
         if (!display_tick) {
             if (on_display) {

@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -150,6 +152,8 @@ bool WaitForQuiet(const std::atomic<bool>& stop, const std::atomic<bool>& abando
 // resogun: everything one monolithic vkCreateGraphicsPipelines call reads, owned in one place so a
 // background thread can build the optimized pipeline after the fast-linked one is in use. The
 // pointers in `info` point into this object, so it never moves (always held by shared_ptr).
+using DynamicStateList = boost::container::static_vector<vk::DynamicState, 32>;
+
 struct PipelineCreateState {
     PipelineCreateState() = default;
     PipelineCreateState(const PipelineCreateState&) = delete;
@@ -172,7 +176,7 @@ struct PipelineCreateState {
     vk::PipelineMultisampleStateCreateInfo multisampling;
     vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control;
     vk::PipelineViewportStateCreateInfo viewport;
-    boost::container::static_vector<vk::DynamicState, 32> dynamic_states;
+    DynamicStateList dynamic_states;
     vk::PipelineDynamicStateCreateInfo dynamic;
     boost::container::static_vector<vk::PipelineShaderStageCreateInfo, MaxShaderStages> stages;
     vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size;
@@ -195,6 +199,39 @@ struct PipelineCreateState {
     vk::PipelineDepthStencilStateCreateInfo depth_stencil{};
     vk::GraphicsPipelineCreateInfo info;
 };
+
+// resogun: the dynamic states of every graphics pipeline; the parts prebuilt for later pipelines
+// need the same ones.
+DynamicStateList DynamicStates(const Instance& instance, bool has_vertex_bindings) {
+    DynamicStateList states = {
+        vk::DynamicState::eViewportWithCount,  vk::DynamicState::eScissorWithCount,
+        vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthTestEnable,
+        vk::DynamicState::eDepthWriteEnable,   vk::DynamicState::eDepthCompareOp,
+        vk::DynamicState::eDepthBiasEnable,    vk::DynamicState::eDepthBias,
+        vk::DynamicState::eStencilTestEnable,  vk::DynamicState::eStencilReference,
+        vk::DynamicState::eStencilCompareMask, vk::DynamicState::eStencilWriteMask,
+        vk::DynamicState::eStencilOp,          vk::DynamicState::eCullMode,
+        vk::DynamicState::eFrontFace,          vk::DynamicState::eRasterizerDiscardEnable,
+        vk::DynamicState::eLineWidth,          vk::DynamicState::ePrimitiveRestartEnable,
+    };
+
+    if (instance.IsDepthBoundsSupported()) {
+        states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
+        states.push_back(vk::DynamicState::eDepthBounds);
+    }
+    if (instance.IsDynamicColorWriteMaskSupported()) {
+        states.push_back(vk::DynamicState::eColorWriteMaskEXT);
+    }
+    if (instance.IsDynamicDepthClipUsed()) {
+        states.push_back(vk::DynamicState::eDepthClipEnableEXT);
+    }
+    if (instance.IsVertexInputDynamicState()) {
+        states.push_back(vk::DynamicState::eVertexInputEXT);
+    } else if (has_vertex_bindings) {
+        states.push_back(vk::DynamicState::eVertexInputBindingStride);
+    }
+    return states;
+}
 
 // resogun: an optimized pipeline built behind a fast-linked one; shared with its build task.
 struct OptimizedPipeline {
@@ -300,30 +337,7 @@ void GraphicsPipeline::FillCreateState(PipelineCreateState& state,
         .pNext = instance.IsDepthClipControlSupported() ? &state.clip_control : nullptr,
     };
 
-    state.dynamic_states = {
-        vk::DynamicState::eViewportWithCount,  vk::DynamicState::eScissorWithCount,
-        vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthTestEnable,
-        vk::DynamicState::eDepthWriteEnable,   vk::DynamicState::eDepthCompareOp,
-        vk::DynamicState::eDepthBiasEnable,    vk::DynamicState::eDepthBias,
-        vk::DynamicState::eStencilTestEnable,  vk::DynamicState::eStencilReference,
-        vk::DynamicState::eStencilCompareMask, vk::DynamicState::eStencilWriteMask,
-        vk::DynamicState::eStencilOp,          vk::DynamicState::eCullMode,
-        vk::DynamicState::eFrontFace,          vk::DynamicState::eRasterizerDiscardEnable,
-        vk::DynamicState::eLineWidth,          vk::DynamicState::ePrimitiveRestartEnable,
-    };
-
-    if (instance.IsDepthBoundsSupported()) {
-        state.dynamic_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
-        state.dynamic_states.push_back(vk::DynamicState::eDepthBounds);
-    }
-    if (instance.IsDynamicColorWriteMaskSupported()) {
-        state.dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
-    }
-    if (instance.IsVertexInputDynamicState()) {
-        state.dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
-    } else if (!state.vertex_bindings.empty()) {
-        state.dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
-    }
+    state.dynamic_states = DynamicStates(instance, !state.vertex_bindings.empty());
 
     state.dynamic = vk::PipelineDynamicStateCreateInfo{
         .dynamicStateCount = static_cast<u32>(state.dynamic_states.size()),
@@ -589,8 +603,9 @@ void GraphicsPipeline::CreateHandles(vk::PipelineCache pipeline_cache,
     auto state = std::make_shared<PipelineCreateState>();
     FillCreateState(*state, infos, runtime_infos, modules, sdata, preloading);
 
-    // resogun: warm-up (preloading) keeps building the optimized pipeline directly.
-    if (auto* libraries = preloading ? nullptr : GraphicsPipelineLibraries::Get();
+    // resogun: the background warm-up (preloading) also joins stored parts, but builds none while
+    // it only restores (StoredPart).
+    if (auto* libraries = GraphicsPipelineLibraries::Get();
         libraries && CreateFromLibraries(*libraries, pipeline_cache, state)) {
         SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
         g_resogun_pipeline_total_ns += NsSince(started);
@@ -600,9 +615,20 @@ void GraphicsPipeline::CreateHandles(vk::PipelineCache pipeline_cache,
 
     const auto binary_directory = Common::FS::GetShaderCachePath(Common::ElfInfo::Instance().GameSerial()) /
         "pipeline-binaries";
+    const bool restore_only = preloading && g_resogun_restore_only;
     auto [pipeline_result, pipe] =
         CreateCachedGraphicsPipeline(device, pipeline_cache, state->info, key,
-                                     instance.GetPipelineBinaryGlobalKey(), binary_directory);
+                                     instance.GetPipelineBinaryGlobalKey(), binary_directory,
+                                     restore_only);
+    if (restore_only && pipeline_result == vk::Result::ePipelineCompileRequired) {
+        restore_missed = true; // no stored binary: the first draw builds it
+        return;
+    }
+    if (pipeline_result != vk::Result::eSuccess && std::ranges::any_of(modules, IsUnreadable)) {
+        // Without a handle its draws are skipped, until the next lookup of the shader whose saved
+        // code is lost translates it again (PipelineCache::DropUnreadable).
+        return;
+    }
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
@@ -617,7 +643,13 @@ void GraphicsPipeline::CreateHandles(vk::PipelineCache pipeline_cache,
         square_info.pColorBlendState = &square_blending;
         auto [square_result, square] =
             CreateCachedGraphicsPipeline(device, pipeline_cache, square_info, key,
-                                         instance.GetPipelineBinaryGlobalKey(), binary_directory);
+                                         instance.GetPipelineBinaryGlobalKey(), binary_directory,
+                                         restore_only);
+        if (restore_only && square_result == vk::Result::ePipelineCompileRequired) {
+            pipeline.reset();
+            restore_missed = true;
+            return;
+        }
         ASSERT_MSG(square_result == vk::Result::eSuccess,
                    "Failed to create the squaring pipeline: {}", vk::to_string(square_result));
         square_pipeline = std::move(square);
@@ -664,15 +696,33 @@ struct GraphicsPipelineLibraries::Impl {
         std::mutex mutex;
         std::condition_variable cv;
         bool ready = false;
+        /// Built before any draw needed it (PrebuildFragment), here or restored from the store,
+        /// and whether a draw has used it.
+        bool prepared = false, used = false;
         vk::UniquePipeline pipeline;
     };
 
+    /// What GetPart did, for the build log.
+    struct PartUse {
+        bool built = false, prepared = false, first_use = false, restored = false;
+        bool refused = false; ///< a stored file was there, but the driver didn't take it
+        size_t stored_bytes = 0; ///< written to the store (preparing)
+        bool not_stored = false; ///< built, but the file could not be written (preparing)
+        double ms = 0; ///< building or restoring it here, or waiting for the thread that was
+    };
+
     const Instance& instance;
+    std::mutex kept_mutex;
+    std::unordered_set<std::string> kept; ///< files of the store this preparation needs
     std::mutex parts_mutex;
     std::array<std::unordered_map<std::string, std::shared_ptr<Part>>, NumPartKinds> parts;
     std::mutex layouts_mutex;
     std::unordered_map<std::string, vk::UniqueDescriptorSetLayout> set_layouts;
     std::unordered_map<std::string, vk::UniquePipelineLayout> layouts;
+    /// The content of every set layout, which names stored parts (handles differ between runs).
+    std::unordered_map<VkDescriptorSetLayout, u64> set_contents;
+    /// Where fragment libraries built before play are kept; empty: they stay in memory.
+    std::filesystem::path store;
     u32 fragment_parts_total = 0;
     std::unordered_set<size_t> fragment_shaders;
     vk::UniquePipelineCache optimizer_cache;
@@ -683,10 +733,15 @@ struct GraphicsPipelineLibraries::Impl {
         auto [result, cache] = instance.GetDevice().createPipelineCacheUnique({});
         ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create optimizer pipeline cache");
         optimizer_cache = std::move(cache);
-        // Low priority, so the optimized builds never take the CPU from draw-path compiles.
+        // Low priority, so the optimized builds never take the CPU from draw-path compiles. Off
+        // with NVIDIA's driver: the joined parts draw as fast as the optimized pipeline (measured
+        // on a GeForce RTX 5070 Ti: 6.25 and 6.38 ms per frame in the same scene), and three holes
+        // took 136 s of processor time to optimize.
         const char* threads_env = std::getenv("RESOGUN_PIPELINE_OPTIMIZE_THREADS");
         const unsigned threads =
-            threads_env ? std::clamp(unsigned(std::atoi(threads_env)), 0u, 8u) : 2u;
+            threads_env ? std::clamp(unsigned(std::atoi(threads_env)), 0u, 8u)
+            : instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ? 0u
+                                                                         : 2u;
         if (threads) {
             optimizer = std::make_unique<AsyncCompiler>(threads, 16384, [](unsigned index) {
                 Common::SetCurrentThreadName(
@@ -720,6 +775,7 @@ struct GraphicsPipelineLibraries::Impl {
             return {};
         }
         const vk::DescriptorSetLayout handle = *set_layout;
+        set_contents[handle] = XXH3_64bits(key.bytes.data(), key.bytes.size());
         set_layouts.emplace(std::move(key.bytes), std::move(set_layout));
         return handle;
     }
@@ -768,7 +824,8 @@ struct GraphicsPipelineLibraries::Impl {
     /// The part for `key`, built here by `build` when no thread has; a thread that finds it being
     /// built waits for that build. Null when it failed.
     template <typename Build>
-    vk::Pipeline GetPart(PartKind kind, std::string&& key, Build&& build) {
+    vk::Pipeline GetPart(PartKind kind, std::string&& key, Build&& build, PartUse* use = nullptr,
+                         bool preparing = false) {
         std::shared_ptr<Part> part;
         bool owner = false;
         {
@@ -799,9 +856,17 @@ struct GraphicsPipelineLibraries::Impl {
                 LOG_ERROR(Render_Vulkan, "resogun: {} pipeline library failed: {}",
                           PartNames[kind], vk::to_string(result));
             }
+            if (use) {
+                use->built = !use->restored;
+                use->prepared = use->restored;
+                use->first_use = true;
+                use->ms = NsSince(started) / 1e6;
+            }
             std::scoped_lock lock{part->mutex};
             part->pipeline = std::move(created);
             part->ready = true;
+            part->prepared = preparing || (use && use->restored);
+            part->used = !preparing;
             part->cv.notify_all();
             return *part->pipeline;
         }
@@ -810,8 +875,17 @@ struct GraphicsPipelineLibraries::Impl {
         if (!part->ready) {
             const auto started = Clock::now();
             part->cv.wait(lock, [&] { return part->ready; });
-            g_library_stats.part_wait_ns += NsSince(started);
+            const u64 waited = NsSince(started);
+            g_library_stats.part_wait_ns += waited;
+            if (use) {
+                use->ms = waited / 1e6;
+            }
         }
+        if (use) {
+            use->prepared = part->prepared;
+            use->first_use = !part->used && !preparing;
+        }
+        part->used |= !preparing;
         return *part->pipeline;
     }
 };
@@ -828,6 +902,10 @@ GraphicsPipelineLibraries::~GraphicsPipelineLibraries() {
 
 GraphicsPipelineLibraries* GraphicsPipelineLibraries::Get() noexcept {
     return g_pipeline_libraries;
+}
+
+bool GraphicsPipelineLibraries::Optimizes() const {
+    return impl->optimizer != nullptr;
 }
 
 void GraphicsPipelineLibraries::StopOptimizer() {
@@ -872,6 +950,434 @@ void GraphicsPipelineLibraries::Report() {
                 s.restore_ns.exchange(0) / 1e6, s.ineligible.exchange(0), optimized,
                 s.optimize_ns.exchange(0) / 1e6, s.optimize_failed.exchange(0),
                 s.optimize_dropped.exchange(0));
+}
+
+// resogun: appends the bindings of one stage from `binding` on; returns the next free one.
+static u32 AppendStageBindings(const Shader::Info& stage, auto& list, u32 binding) {
+    const auto stage_bit = LogicalStageToStageBit[u32(stage.sw_stage)];
+    for (size_t i = 0; i < stage.buffers.size(); ++i) {
+        list.push_back({
+            .binding = binding++,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = stage_bit,
+        });
+    }
+    for (const auto& image : stage.images) {
+        const u32 num_bindings = image.NumBindings(stage);
+        list.push_back({
+            .binding = binding,
+            .descriptorType = image.is_written ? vk::DescriptorType::eStorageImage
+                                               : vk::DescriptorType::eSampledImage,
+            .descriptorCount = num_bindings,
+            .stageFlags = stage_bit,
+        });
+        binding += num_bindings;
+    }
+    for (size_t i = 0; i < stage.samplers.size(); ++i) {
+        list.push_back({
+            .binding = binding++,
+            .descriptorType = vk::DescriptorType::eSampler,
+            .descriptorCount = 1,
+            .stageFlags = stage_bit,
+        });
+    }
+    return binding;
+}
+
+namespace {
+void AddMultisampling(PartKey& key, const vk::PipelineMultisampleStateCreateInfo& state) {
+    key.Add(state.rasterizationSamples);
+    key.Add(state.sampleShadingEnable);
+    key.Add(state.minSampleShading);
+    key.Add(state.alphaToCoverageEnable);
+    key.Add(state.alphaToOneEnable);
+}
+
+/// One library, from the store when it was built before play. `key` finds it among the loaded ones.
+/// `name` holds the content it is made of, set layout, dynamic state and driver apart, and is empty
+/// for a part that is never stored.
+vk::Pipeline StoredPart(GraphicsPipelineLibraries::Impl& lib, PartKind kind,
+                        vk::PipelineCache cache, const vk::GraphicsPipelineCreateInfo& info,
+                        std::string&& key, PartKey&& name, vk::DescriptorSetLayout set,
+                        GraphicsPipelineLibraries::Impl::PartUse* use, bool preparing) {
+    const vk::Device device = lib.instance.GetDevice();
+    const auto& global_key = lib.instance.GetPipelineBinaryGlobalKey();
+    PipelineBinaryCache::Key id;
+    std::filesystem::path file;
+    if (!name.bytes.empty() && !lib.store.empty()) {
+        name.Add(u32(kind));
+        // Another driver version has files of its own, so an update prepares them again.
+        name.Add(global_key.keySize);
+        for (u32 i = 0; i < global_key.keySize; ++i) {
+            name.Add(global_key.key[i]);
+        }
+        {
+            std::scoped_lock lock{lib.layouts_mutex};
+            name.Add(lib.set_contents[set]);
+        }
+        for (u32 i = 0; i < info.pDynamicState->dynamicStateCount; ++i) {
+            name.Add(info.pDynamicState->pDynamicStates[i]);
+        }
+        const auto hash = XXH3_128bits(name.bytes.data(), name.bytes.size());
+        id.resize(sizeof(hash));
+        std::memcpy(id.data(), &hash, sizeof(hash));
+        file = lib.store / fmt::format("{:016x}{:016x}.bin", hash.high64, hash.low64);
+    }
+    if (preparing && !file.empty()) {
+        // Built, written and dropped again: thousands of loaded libraries take gigabytes.
+        const auto keep = [&] {
+            std::scoped_lock lock{lib.kept_mutex};
+            lib.kept.insert(file.filename().string());
+        };
+        if (IsStoredLibraryIntact(global_key, file, id)) {
+            use->restored = true;
+            keep();
+            return {};
+        }
+        auto built = BuildStoredLibrary(device, info, global_key, file, id, &use->stored_bytes);
+        use->built = built.result == vk::Result::eSuccess && use->stored_bytes;
+        use->not_stored = built.result == vk::Result::eSuccess && !use->stored_bytes;
+        if (use->built) {
+            keep();
+        }
+        if (built.result == vk::Result::eSuccess) {
+            ++g_library_stats.built[kind];
+        } else {
+            ++g_library_stats.failed[kind];
+        }
+        return {};
+    }
+    if (g_resogun_restore_only) {
+        std::error_code error;
+        if (file.empty() || !std::filesystem::exists(file, error)) {
+            return {};
+        }
+    }
+    return lib.GetPart(
+        kind, std::move(key),
+        [&]() -> vk::ResultValue<vk::UniquePipeline> {
+            if (!file.empty()) {
+                if (auto restored = RestoreStoredLibrary(device, info, global_key, file, id)) {
+                    use->restored = true;
+                    return {vk::Result::eSuccess, std::move(restored)};
+                }
+                std::error_code error;
+                use->refused = std::filesystem::exists(file, error);
+                if (use->refused && !IsStoredLibraryIntact(global_key, file, id)) {
+                    // Damaged: the next start prepares what is missing.
+                    std::filesystem::remove(file, error);
+                    std::filesystem::remove(lib.store / "prepared.bin", error);
+                }
+            }
+            const DriverStages stages{info, DriverStages::Use::Compile};
+            if (!stages.complete) {
+                return {vk::Result::eErrorUnknown, vk::UniquePipeline{}}; // its shader is translated again
+            }
+            return device.createGraphicsPipelineUnique(cache, stages.info);
+        },
+        use, preparing);
+}
+
+/// Everything a fragment shader library is built from.
+struct FragmentPartState {
+    const vk::PipelineShaderStageCreateInfo* stage = nullptr;
+    size_t stage_hash = 0;
+    bool uses_subgroup_size = false;
+    vk::PipelineLayout layout;
+    vk::DescriptorSetLayout set; ///< the shader's resources
+    const vk::PipelineMultisampleStateCreateInfo* multisampling = nullptr;
+    const vk::PipelineDepthStencilStateCreateInfo* depth_stencil = nullptr;
+    const vk::PipelineDynamicStateCreateInfo* dynamic = nullptr;
+};
+
+/// The fragment library for a shader, keyed by the content of its SPIR-V: one built before play
+/// (PrebuildFragment) serves the module a draw makes later. The attachment formats are state of
+/// the fragment output interface, not of the fragment shader (Vulkan, "Pipeline Creation"), so
+/// one library serves every pass.
+vk::Pipeline BuildFragmentPart(GraphicsPipelineLibraries::Impl& lib, vk::PipelineCache cache,
+                               const FragmentPartState& state,
+                               GraphicsPipelineLibraries::Impl::PartUse* use, bool preparing) {
+    PartKey key;
+    const u64 content = state.stage ? ShaderModuleHash(state.stage->module) : 0;
+    key.Add(content);
+    if (!content) {
+        key.Add(state.stage_hash);
+        key.Add(state.stage ? static_cast<VkShaderModule>(state.stage->module) : VkShaderModule{});
+    }
+    key.Add(state.uses_subgroup_size);
+    key.Add(static_cast<VkPipelineLayout>(state.layout));
+    AddMultisampling(key, *state.multisampling);
+    key.Add(state.dynamic->dynamicStateCount);
+    for (u32 i = 0; i < state.dynamic->dynamicStateCount; ++i) {
+        key.Add(state.dynamic->pDynamicStates[i]);
+    }
+    const vk::PipelineRenderingCreateInfo no_attachments{};
+    const vk::GraphicsPipelineLibraryCreateInfoEXT part{
+        .pNext = &no_attachments,
+        .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader,
+    };
+    const vk::GraphicsPipelineCreateInfo info{
+        .pNext = &part,
+        .flags = vk::PipelineCreateFlagBits::eLibraryKHR,
+        .stageCount = state.stage ? 1u : 0u,
+        .pStages = state.stage,
+        .pMultisampleState = state.multisampling,
+        .pDepthStencilState = state.depth_stencil,
+        .pDynamicState = state.dynamic,
+        .layout = state.layout,
+    };
+    PartKey name;
+    if (content) {
+        name.Add(content);
+        name.Add(state.uses_subgroup_size);
+        AddMultisampling(name, *state.multisampling);
+    }
+    const auto result = StoredPart(lib, FragmentPart, cache, info, std::move(key.bytes),
+                                   std::move(name), state.set, use, preparing);
+    if (use->first_use && !preparing) {
+        lib.NoteFragmentPart(state.stage_hash);
+    }
+    return result;
+}
+
+/// Everything a library of the stages before rasterization is built from.
+struct VertexPartState {
+    std::span<const vk::PipelineShaderStageCreateInfo> stages;
+    std::array<size_t, 2> stage_hashes{}; ///< vertex, geometry
+    bool uses_subgroup_size = false;
+    vk::PipelineLayout layout;
+    vk::DescriptorSetLayout set; ///< the shaders' resources
+    const vk::PipelineRasterizationStateCreateInfo* raster = nullptr; ///< with its chain
+    int provoking_vertex = -1, depth_clip = -1, negative_one_to_one = -1; ///< -1: not supported
+    const vk::PipelineViewportStateCreateInfo* viewport = nullptr;
+    const vk::PipelineDynamicStateCreateInfo* dynamic = nullptr;
+};
+
+/// The library of the vertex (and geometry) shaders. With a vertex shader alone it is keyed by the
+/// content of its SPIR-V like a fragment library, and can be built before play.
+vk::Pipeline BuildVertexPart(GraphicsPipelineLibraries::Impl& lib, vk::PipelineCache cache,
+                             const VertexPartState& state,
+                             GraphicsPipelineLibraries::Impl::PartUse* use, bool preparing) {
+    PartKey key, name;
+    const u64 content = state.stages.size() == 1 &&
+                                state.stages[0].stage == vk::ShaderStageFlagBits::eVertex
+                            ? ShaderModuleHash(state.stages[0].module)
+                            : 0;
+    const auto add_state = [&](PartKey& to) {
+        to.Add(state.uses_subgroup_size);
+        to.Add(state.raster->depthClampEnable);
+        to.Add(state.raster->rasterizerDiscardEnable);
+        to.Add(state.raster->polygonMode);
+        to.Add(state.raster->lineWidth);
+        to.Add(state.provoking_vertex);
+        to.Add(state.depth_clip);
+        to.Add(state.negative_one_to_one);
+    };
+    key.Add(content);
+    if (!content) {
+        // Module handles plus the stage hashes (hash and permutation): a destroyed module's
+        // handle may come back for another shader.
+        for (const auto hash : state.stage_hashes) {
+            key.Add(hash);
+        }
+        for (const auto& stage : state.stages) {
+            key.Add(u32(stage.stage));
+            key.Add(static_cast<VkShaderModule>(stage.module));
+        }
+    } else {
+        name.Add(content);
+        add_state(name);
+    }
+    add_state(key);
+    key.Add(static_cast<VkPipelineLayout>(state.layout));
+    key.Add(state.dynamic->dynamicStateCount);
+    for (u32 i = 0; i < state.dynamic->dynamicStateCount; ++i) {
+        key.Add(state.dynamic->pDynamicStates[i]);
+    }
+    const vk::PipelineRenderingCreateInfo no_attachments{};
+    const vk::GraphicsPipelineLibraryCreateInfoEXT part{
+        .pNext = &no_attachments,
+        .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders,
+    };
+    const vk::GraphicsPipelineCreateInfo info{
+        .pNext = &part,
+        .flags = vk::PipelineCreateFlagBits::eLibraryKHR,
+        .stageCount = static_cast<u32>(state.stages.size()),
+        .pStages = state.stages.data(),
+        .pViewportState = state.viewport,
+        .pRasterizationState = state.raster,
+        .pDynamicState = state.dynamic,
+        .layout = state.layout,
+    };
+    return StoredPart(lib, PreRasterPart, cache, info, std::move(key.bytes), std::move(name),
+                      state.set, use, preparing);
+}
+} // namespace
+
+GraphicsPipelineLibraries::Prebuilt GraphicsPipelineLibraries::PrebuildFragment(
+    const Shader::Info& info, const Shader::RuntimeInfo& runtime, std::span<const u32> spirv,
+    vk::PipelineCache cache) {
+    auto& lib = *impl;
+    const Instance& instance = lib.instance;
+    if (!Shader::Backend::SplitStageSets() || !instance.IsVertexInputDynamicState() ||
+        !instance.IsExtendedDynamicState3Supported()) {
+        return Prebuilt::Failed;
+    }
+    // Set 0 as BuildDescSetLayout makes it for a pipeline with this fragment shader.
+    std::vector<vk::DescriptorSetLayoutBinding> bindings;
+    const u32 count = AppendStageBindings(info, bindings, 0);
+    const vk::DescriptorSetLayout set0 = lib.GetSetLayout(
+        bindings, count < instance.MaxPushDescriptors()
+                      ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                      : vk::DescriptorSetLayoutCreateFlagBits{});
+    if (!set0) {
+        return Prebuilt::Failed;
+    }
+    const std::array<vk::DescriptorSetLayout, 2> sets{set0, vk::DescriptorSetLayout{}};
+    const auto& flags = runtime.hw.fs.addr_flags;
+    const vk::PipelineMultisampleStateCreateInfo multisampling{
+        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+        .sampleShadingEnable = flags.persp_sample_ena || flags.linear_sample_ena,
+    };
+    const vk::PipelineDepthStencilStateCreateInfo depth_stencil{};
+    const auto dynamic_states = DynamicStates(instance, false);
+    const vk::PipelineDynamicStateCreateInfo dynamic{
+        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+        .pDynamicStates = dynamic_states.data(),
+    };
+    const vk::ShaderModule module = CompileSPV(spirv, instance.GetDevice());
+    const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{
+        .requiredSubgroupSize = 64,
+    };
+    const bool uses_subgroup_size = instance.IsSubgroupSize64Supported();
+    const vk::PipelineShaderStageCreateInfo stage{
+        .pNext = uses_subgroup_size ? &subgroup_size : nullptr,
+        .stage = vk::ShaderStageFlagBits::eFragment,
+        .module = module,
+        .pName = "main",
+    };
+    Impl::PartUse use;
+    const vk::Pipeline part = BuildFragmentPart(lib, cache,
+                                                {
+                                                    .stage = &stage,
+                                                    .stage_hash = info.pgm_hash,
+                                                    .uses_subgroup_size = uses_subgroup_size,
+                                                    .layout = lib.GetLayout(sets, true),
+                                                    .set = set0,
+                                                    .multisampling = &multisampling,
+                                                    .depth_stencil = &depth_stencil,
+                                                    .dynamic = &dynamic,
+                                                },
+                                                &use, true);
+    instance.GetDevice().destroyShaderModule(module);
+    stored_bytes += use.stored_bytes;
+    if (!impl->store.empty()) {
+        return use.built        ? Prebuilt::Built
+               : use.restored   ? Prebuilt::Already
+               : use.not_stored ? Prebuilt::NotStored
+                                : Prebuilt::Failed;
+    }
+    return !part ? Prebuilt::Failed : use.built ? Prebuilt::Built : Prebuilt::Already;
+}
+
+GraphicsPipelineLibraries::Prebuilt GraphicsPipelineLibraries::PrebuildVertex(
+    const Shader::Info& info, std::span<const u32> spirv, vk::PipelineCache cache) {
+    auto& lib = *impl;
+    const Instance& instance = lib.instance;
+    if (!Shader::Backend::SplitStageSets() || !instance.IsVertexInputDynamicState() ||
+        !instance.IsExtendedDynamicState3Supported()) {
+        return Prebuilt::Failed;
+    }
+    // Set 1 as CreateFromLibraries makes it for a pipeline with this vertex shader.
+    std::vector<vk::DescriptorSetLayoutBinding> bindings;
+    AppendStageBindings(info, bindings, 0);
+    const vk::DescriptorSetLayout set1 = lib.GetSetLayout(bindings, {});
+    if (!set1) {
+        return Prebuilt::Failed;
+    }
+    const std::array<vk::DescriptorSetLayout, 2> sets{vk::DescriptorSetLayout{}, set1};
+    // The state the game's own draws have (FillCreateState makes it from the pipeline key).
+    const bool provoking_vertex = instance.IsProvokingVertexSupported();
+    const bool depth_clip = instance.IsDepthClipEnableSupported();
+    const bool clip_control = instance.IsDepthClipControlSupported();
+    const vk::PipelineRasterizationDepthClipStateCreateInfoEXT depth_clip_state{
+        .depthClipEnable = true,
+    };
+    const vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_state{
+        .pNext = depth_clip ? &depth_clip_state : nullptr,
+        .provokingVertexMode = vk::ProvokingVertexModeEXT::eFirstVertex,
+    };
+    const vk::PipelineRasterizationStateCreateInfo raster{
+        .pNext = provoking_vertex ? static_cast<const void*>(&provoking_state)
+                 : depth_clip     ? static_cast<const void*>(&depth_clip_state)
+                                  : nullptr,
+        .depthClampEnable = depth_clip,
+        .polygonMode = vk::PolygonMode::eFill,
+        .lineWidth = 1.0f,
+    };
+    const vk::PipelineViewportDepthClipControlCreateInfoEXT clip_state{.negativeOneToOne = true};
+    const vk::PipelineViewportStateCreateInfo viewport{
+        .pNext = clip_control ? &clip_state : nullptr,
+    };
+    const auto dynamic_states = DynamicStates(instance, false);
+    const vk::PipelineDynamicStateCreateInfo dynamic{
+        .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
+        .pDynamicStates = dynamic_states.data(),
+    };
+    const vk::ShaderModule module = CompileSPV(spirv, instance.GetDevice());
+    const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{
+        .requiredSubgroupSize = 64,
+    };
+    const bool uses_subgroup_size = instance.IsSubgroupSize64Supported();
+    const vk::PipelineShaderStageCreateInfo stage{
+        .pNext = uses_subgroup_size ? &subgroup_size : nullptr,
+        .stage = vk::ShaderStageFlagBits::eVertex,
+        .module = module,
+        .pName = "main",
+    };
+    Impl::PartUse use;
+    const vk::Pipeline part = BuildVertexPart(
+        lib, cache,
+        {
+            .stages = std::span{&stage, 1},
+            .stage_hashes = {size_t(info.pgm_hash), 0},
+            .uses_subgroup_size = uses_subgroup_size,
+            .layout = lib.GetLayout(sets, true),
+            .set = set1,
+            .raster = &raster,
+            .provoking_vertex =
+                provoking_vertex ? int(vk::ProvokingVertexModeEXT::eFirstVertex) : -1,
+            .depth_clip = depth_clip ? 1 : -1,
+            .negative_one_to_one = clip_control ? 1 : -1,
+            .viewport = &viewport,
+            .dynamic = &dynamic,
+        },
+        &use, true);
+    instance.GetDevice().destroyShaderModule(module);
+    stored_bytes += use.stored_bytes;
+    if (!impl->store.empty()) {
+        return use.built        ? Prebuilt::Built
+               : use.restored   ? Prebuilt::Already
+               : use.not_stored ? Prebuilt::NotStored
+                                : Prebuilt::Failed;
+    }
+    return !part ? Prebuilt::Failed : use.built ? Prebuilt::Built : Prebuilt::Already;
+}
+
+u32 GraphicsPipelineLibraries::CleanStore() {
+    std::scoped_lock lock{impl->kept_mutex};
+    return impl->store.empty() || impl->kept.empty()
+               ? 0
+               : PipelineBinaryCache::KeepOnly(impl->store, impl->kept);
+}
+
+bool GraphicsPipelineLibraries::UseStore(const std::filesystem::path& directory) {
+    if (!impl->instance.GetPipelineBinaryGlobalKey().keySize) {
+        return false;
+    }
+    impl->store = directory;
+    return true;
 }
 
 bool GraphicsPipeline::CreateFromLibraries(GraphicsPipelineLibraries& libraries,
@@ -938,11 +1444,7 @@ bool GraphicsPipeline::CreateFromLibraries(GraphicsPipelineLibraries& libraries,
         }
     };
     const auto add_multisampling = [&](PartKey& part_key) {
-        part_key.Add(state->multisampling.rasterizationSamples);
-        part_key.Add(state->multisampling.sampleShadingEnable);
-        part_key.Add(state->multisampling.minSampleShading);
-        part_key.Add(state->multisampling.alphaToCoverageEnable);
-        part_key.Add(state->multisampling.alphaToOneEnable);
+        AddMultisampling(part_key, state->multisampling);
     };
     const auto library_info = [](vk::GraphicsPipelineLibraryFlagsEXT flags) {
         return vk::GraphicsPipelineLibraryCreateInfoEXT{.flags = flags};
@@ -976,79 +1478,81 @@ bool GraphicsPipeline::CreateFromLibraries(GraphicsPipelineLibraries& libraries,
             pre_stages.push_back(stage);
         }
     }
-    // Module handles plus the stage hashes (hash and permutation): a destroyed module's handle
-    // may come back for another shader.
-    PartKey pre_key;
-    pre_key.Add(key.stage_hashes[u32(Shader::SwStage::Vertex)]);
-    pre_key.Add(key.stage_hashes[u32(Shader::SwStage::Geometry)]);
-    for (const auto& stage : pre_stages) {
-        pre_key.Add(u32(stage.stage));
-        pre_key.Add(static_cast<VkShaderModule>(stage.module));
-    }
-    pre_key.Add(state->uses_subgroup_size);
-    pre_key.Add(static_cast<VkPipelineLayout>(pre_layout));
     const auto& raster = state->raster_chain.get<vk::PipelineRasterizationStateCreateInfo>();
-    pre_key.Add(raster.depthClampEnable);
-    pre_key.Add(raster.rasterizerDiscardEnable);
-    pre_key.Add(raster.polygonMode);
-    pre_key.Add(raster.lineWidth);
-    pre_key.Add(state->has_provoking_vertex
-                    ? u32(state->raster_chain
-                              .get<vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT>()
-                              .provokingVertexMode)
-                    : ~0u);
-    pre_key.Add(state->has_depth_clip
-                    ? u32(state->raster_chain
-                              .get<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>()
-                              .depthClipEnable)
-                    : ~0u);
-    pre_key.Add(state->viewport.pNext ? u32(state->clip_control.negativeOneToOne) : ~0u);
-    add_dynamic(pre_key);
-    const vk::Pipeline pre_part = lib.GetPart(PreRasterPart, std::move(pre_key.bytes), [&] {
-        auto part = library_info(vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders);
-        part.pNext = &no_attachments;
-        return create({
-            .pNext = &part,
-            .flags = vk::PipelineCreateFlagBits::eLibraryKHR,
-            .stageCount = static_cast<u32>(pre_stages.size()),
-            .pStages = pre_stages.data(),
-            .pViewportState = &state->viewport,
-            .pRasterizationState = &state->raster_chain.get(),
-            .pDynamicState = &state->dynamic,
-            .layout = pre_layout,
-        });
-    });
-
-    // Fragment shader: the module, the layout, multisampling and the depth-stencil formats.
-    const vk::PipelineRenderingCreateInfo depth_only{
-        .depthAttachmentFormat = state->rendering.depthAttachmentFormat,
-        .stencilAttachmentFormat = state->rendering.stencilAttachmentFormat,
+    const VertexPartState vertex_state{
+        .stages = pre_stages,
+        .stage_hashes = {key.stage_hashes[u32(Shader::SwStage::Vertex)],
+                         key.stage_hashes[u32(Shader::SwStage::Geometry)]},
+        .uses_subgroup_size = state->uses_subgroup_size,
+        .layout = pre_layout,
+        .set = set1,
+        .raster = &raster,
+        .provoking_vertex =
+            state->has_provoking_vertex
+                ? int(state->raster_chain
+                          .get<vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT>()
+                          .provokingVertexMode)
+                : -1,
+        .depth_clip = state->has_depth_clip
+                          ? int(state->raster_chain
+                                    .get<vk::PipelineRasterizationDepthClipStateCreateInfoEXT>()
+                                    .depthClipEnable)
+                          : -1,
+        .negative_one_to_one =
+            state->viewport.pNext ? int(state->clip_control.negativeOneToOne) : -1,
+        .viewport = &state->viewport,
+        .dynamic = &state->dynamic,
     };
-    PartKey fragment_key;
-    fragment_key.Add(key.stage_hashes[u32(Shader::SwStage::Fragment)]);
-    fragment_key.Add(fragment_stage ? static_cast<VkShaderModule>(fragment_stage->module)
-                                    : VkShaderModule{});
-    fragment_key.Add(state->uses_subgroup_size);
-    fragment_key.Add(static_cast<VkPipelineLayout>(fragment_layout));
-    add_multisampling(fragment_key);
-    fragment_key.Add(depth_only.depthAttachmentFormat);
-    fragment_key.Add(depth_only.stencilAttachmentFormat);
-    add_dynamic(fragment_key);
-    const vk::Pipeline fragment_part = lib.GetPart(FragmentPart, std::move(fragment_key.bytes), [&] {
-        lib.NoteFragmentPart(key.stage_hashes[u32(Shader::SwStage::Fragment)]);
-        auto part = library_info(vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader);
-        part.pNext = &depth_only;
-        return create({
-            .pNext = &part,
-            .flags = vk::PipelineCreateFlagBits::eLibraryKHR,
-            .stageCount = fragment_stage ? 1u : 0u,
-            .pStages = fragment_stage,
-            .pMultisampleState = &state->multisampling,
-            .pDepthStencilState = &state->depth_stencil,
-            .pDynamicState = &state->dynamic,
+    GraphicsPipelineLibraries::Impl::PartUse pre_use;
+    const vk::Pipeline pre_part =
+        BuildVertexPart(lib, pipeline_cache, vertex_state, &pre_use, false);
+    if (BuildLogEnabled() && !pre_stages.empty() && (pre_use.first_use || pre_use.ms > 1.0)) {
+        std::printf("Vertex part: at %.2f s, %s, %.1f ms, %s %016llx, %zu stages, raster %d %d %d "
+                    "%.1f, provoking %d, depth clip %d, clip %d, %u bindings\n",
+                    BuildLogSeconds(),
+                    pre_use.refused    ? "built after a refused file"
+                    : pre_use.built    ? "built for a draw"
+                    : pre_use.restored ? "restored"
+                    : pre_use.prepared ? "prepared"
+                                       : "waited",
+                    pre_use.ms, FindGuestName(pre_stages[0].module).c_str(),
+                    static_cast<unsigned long long>(ShaderModuleHash(pre_stages[0].module)),
+                    pre_stages.size(), int(raster.depthClampEnable),
+                    int(raster.rasterizerDiscardEnable), int(raster.polygonMode), raster.lineWidth,
+                    vertex_state.provoking_vertex, vertex_state.depth_clip,
+                    vertex_state.negative_one_to_one,
+                    u32(stage_layout_bindings.size()));
+    }
+
+    // Fragment shader: its SPIR-V, the layout and multisampling.
+    GraphicsPipelineLibraries::Impl::PartUse fragment_use;
+    const vk::Pipeline fragment_part = BuildFragmentPart(
+        lib, pipeline_cache,
+        {
+            .stage = fragment_stage,
+            .stage_hash = key.stage_hashes[u32(Shader::SwStage::Fragment)],
+            .uses_subgroup_size = state->uses_subgroup_size,
             .layout = fragment_layout,
-        });
-    });
+            .set = set0,
+            .multisampling = &state->multisampling,
+            .depth_stencil = &state->depth_stencil,
+            .dynamic = &state->dynamic,
+        },
+        &fragment_use, false);
+    if (BuildLogEnabled() && fragment_stage && (fragment_use.first_use || fragment_use.ms > 1.0)) {
+        std::printf("Fragment part: at %.2f s, %s, %.1f ms, %s %016llx, samples %u, sample shading "
+                    "%u\n",
+                    BuildLogSeconds(),
+                    fragment_use.refused    ? "built after a refused file"
+                    : fragment_use.built    ? "built for a draw"
+                    : fragment_use.restored ? "restored"
+                    : fragment_use.prepared ? "prepared"
+                                            : "waited",
+                    fragment_use.ms, FindGuestName(fragment_stage->module).c_str(),
+                    static_cast<unsigned long long>(ShaderModuleHash(fragment_stage->module)),
+                    u32(state->multisampling.rasterizationSamples),
+                    u32(state->multisampling.sampleShadingEnable));
+    }
 
     // Fragment output: attachment formats and samples, blending, logic op.
     PartKey output_key;
@@ -1210,12 +1714,12 @@ template void GraphicsPipeline::GetVertexInputs(
 
 void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     // resogun: with split stage sets the fragment shader's bindings (set 0) and the other
-    // stages' (set 1) go to separate lists; binding numbers are the same either way.
+    // stages' (set 1) go to separate lists, each numbered from 0.
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> stage_bindings;
-    u32 binding{};
+    u32 binding{}, stage_binding{}, num_buffers{}, num_user_data{};
     split_sets = Shader::Backend::SplitStageSets();
-    split_binding = 0;
+    split_writes = 0;
 
     for (const auto* stage : stages) {
         if (!stage) {
@@ -1223,43 +1727,19 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         }
         const bool set1 = split_sets && stage->sw_stage != Shader::SwStage::Fragment;
         auto& list = set1 ? stage_bindings : bindings;
-        const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
-        for (const auto& buffer : stage->buffers) {
-            const auto sharp =
-                preloading ? AmdGpu::Buffer{}
-                           : buffer.GetSharp(*stage); // See for the comment in compute PL creation
-            list.push_back({
-                .binding = binding++,
-                .descriptorType = vk::DescriptorType::eStorageBuffer,
-                .descriptorCount = 1,
-                .stageFlags = stage_bit,
-            });
+        auto& next = set1 ? stage_binding : binding;
+        next = AppendStageBindings(*stage, list, next);
+        if (split_sets && !set1) {
+            split_writes = u32(list.size());
         }
-        for (const auto& image : stage->images) {
-            const u32 num_bindings = image.NumBindings(*stage);
-            list.push_back({
-                .binding = binding,
-                .descriptorType = image.is_written ? vk::DescriptorType::eStorageImage
-                                                   : vk::DescriptorType::eSampledImage,
-                .descriptorCount = num_bindings,
-                .stageFlags = stage_bit,
-            });
-            binding += num_bindings;
-        }
-        for (const auto& sampler : stage->samplers) {
-            list.push_back({
-                .binding = binding++,
-                .descriptorType = vk::DescriptorType::eSampler,
-                .descriptorCount = 1,
-                .stageFlags = stage_bit,
-            });
-        }
-        if (stage->sw_stage == Shader::SwStage::Fragment) {
-            split_binding = binding;
-        }
+        num_buffers += u32(stage->buffers.size());
+        num_user_data += stage->ud_mask.NumRegs();
     }
+    // The fragment shader's push data slots go up from 0, the other stages' down from the end.
+    ASSERT_MSG(num_buffers <= Shader::NUM_BUFFERS && num_user_data <= Shader::NUM_USER_DATA_REGS,
+               "Too many buffers or user data registers");
     // Only set 0 may be a push descriptor set: with split sets it holds the fragment shader's.
-    uses_push_descriptors = (split_sets ? split_binding : binding) < instance.MaxPushDescriptors();
+    uses_push_descriptors = binding < instance.MaxPushDescriptors();
     const auto flags = uses_push_descriptors
                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                            : vk::DescriptorSetLayoutCreateFlagBits{};

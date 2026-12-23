@@ -74,6 +74,9 @@ struct Program {
     /// each at its own index.
     boost::container::small_vector<std::shared_ptr<AsyncShaderCompilation>, 2> pending;
     bool compilation_failed = false;
+    /// resogun: every saved permutation is in `modules`. The background warm-up adds only those
+    /// the saved pipelines use, so the first draw still has to read the others.
+    bool disk_loaded = false;
     std::vector<Shader::StageSpecialization> failed_permutations;
     /// resogun: an async build failed; the next lookup builds it once on the GPU thread.
     bool retry_initial = false;
@@ -147,6 +150,9 @@ struct PrepWorker {
 
 struct PreparedDraw;
 
+/// The meaning of a vertex shader's extra position exports; returns how many there are.
+u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsOutputControl& ctl);
+
 class PipelineCache {
 public:
     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
@@ -158,8 +164,22 @@ public:
     void WarmUp(const std::function<void(u32 done, u32 total)>& progress = {});
     /// resogun: the same load on low-priority threads while the game runs; the GPU thread takes
     /// the results a few at a time (PumpWarmUp). False when it cannot (zip archive store).
-    bool StartBackgroundWarmUp();
+    /// With `restore_only` (the on-demand preload) only graphics pipelines with a stored binary
+    /// are made; the rest are left to the draws that need them.
+    bool StartBackgroundWarmUp(bool restore_only = false);
     void StartOnDemand();
+    /// resogun: before play, translates the shaders the game's files ask for and builds their
+    /// pipeline libraries, on most CPU threads (vk_shader_prepare.cpp). Returns when done, at once
+    /// when an earlier start did it. `progress` gets the part done and the seconds left (below 0:
+    /// not known yet), and returns false to stop.
+    void PrepareShaders(const std::function<bool(float done, double seconds_left)>& progress);
+    /// resogun: saves one prepared translation as if a draw had made it, so the draws that come to
+    /// the same specialization do not translate. False when the program has it already. The caller
+    /// holds prepared_mutex.
+    bool AddPrepared(const Shader::ShaderParams& params, Shader::Info&& info,
+                     Shader::StageSpecialization&& spec, std::vector<u32>&& spirv, u64 content);
+    /// resogun: build log: what sets a new permutation apart from the closest one there is.
+    void NoteNewPermutation(const Program& program, const Shader::StageSpecialization& spec) const;
     void Sync();
     void ReportCompilerStats();
 
@@ -291,6 +311,9 @@ private:
     std::vector<std::shared_ptr<AsyncShaderCompilation>> pending_shaders;
     /// resogun: exclusive for program/permutation insertions, shared for worker lookups.
     std::shared_mutex programs_mutex;
+    std::mutex prepared_mutex; ///< resogun: AddPrepared, called by the prepare threads
+    struct PrepareJob;         ///< resogun: PrepareShaders and its threads
+    std::shared_ptr<PrepareJob> prepare_job;
     u64 prepared_hits = 0, prepared_misses = 0;
     const PreparedDraw* used_prepared = nullptr;
     const char* miss_reason = "";
@@ -325,6 +348,9 @@ private:
     bool LoadDiskProgram(u64 hash);
     /// Creates the module of a saved permutation on its first use. False leaves the slot empty.
     bool CreateDiskModule(u64 hash, Program& program, size_t perm_idx);
+    bool StandInsAllowed() const;
+    vk::ShaderModule SavedModule(const Shader::Info& info, size_t perm_idx, u64 content);
+    void DropUnreadable(u64 hash, Program& program, size_t perm_idx);
     /// resogun: once a permutation has its module, points it at the lowest permutation of the
     /// program with byte-identical SPIR-V, runtime info and fetch shader, so their draws share
     /// one pipeline key and the driver compiles it once. GPU thread.

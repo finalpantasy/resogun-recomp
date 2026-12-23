@@ -11,18 +11,21 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 
+#include <atomic>
 #include <miniz.h>
 
 #include <condition_variable>
 #include <functional>
 #include <future>
 #include <mutex>
+#include <future>
+#include <memory>
 #include <queue>
 
 namespace {
 
 std::mutex submit_mutex{};
-u32 num_requests{};
+std::atomic<u32> num_requests{}; // resogun: atomic, the worker counts down without the lock
 std::condition_variable_any request_cv{};
 std::queue<std::packaged_task<void()>> req_queue{};
 std::mutex m_request{};
@@ -40,7 +43,7 @@ void ProcessIO(const std::stop_token& stoken) {
     while (!stoken.stop_requested()) {
         {
             std::unique_lock lk{submit_mutex};
-            Common::CondvarWait(request_cv, lk, stoken, [&] { return num_requests; });
+            Common::CondvarWait(request_cv, lk, stoken, [&] { return num_requests != 0; });
         }
 
         if (stoken.stop_requested()) {
@@ -236,7 +239,34 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& da
 
     auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return LoadVector(type, path, data);
+    LoadVector(type, path, data);
+    if (type == BlobType::ShaderBinary && data.size() == 2 && data[0] == SameBlobMagic) {
+        const auto other = name.substr(0, name.rfind('_') + 1) + std::to_string(data[1]);
+        data.clear();
+        if (other != name) {
+            path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{other}
+                                                              : cache_path / other;
+            LoadVector(type, path, data);
+        }
+    }
+}
+
+void DataBase::Flush() {
+    if (!opened) {
+        return;
+    }
+    auto done = std::make_shared<std::promise<void>>();
+    auto written = done->get_future();
+    {
+        std::scoped_lock lock{m_request};
+        req_queue.emplace([done] { done->set_value(); });
+    }
+    {
+        std::scoped_lock lk{submit_mutex};
+        ++num_requests;
+        request_cv.notify_one();
+    }
+    written.wait();
 }
 
 size_t DataBase::CountBlobs(BlobType type) {

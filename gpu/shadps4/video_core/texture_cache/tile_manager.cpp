@@ -82,9 +82,40 @@ TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     ASSERT_MSG(layout_result == vk::Result::eSuccess, "Failed to create pipeline layout: {}",
                vk::to_string(layout_result));
     pl_layout = std::move(layout);
+
+    // resogun: the detilers this game uses are built at startup, off the GPU thread. Built on
+    // first use, each took 11-16 ms, ~40 ms of them inside the 3D menu's texture load frame.
+    // Others are still built on demand.
+    prewarm_thread = std::thread([this] {
+        static constexpr std::pair<u32, u32> detilers[] = {
+            {2, 16}, {2, 32}, {10, 32}, {13, 8}, {13, 32}, {13, 64},
+            {13, 128}, {14, 32}, {14, 64}, {14, 128},
+        };
+        for (const auto& [mode, bits] : detilers) {
+            const TilingKey key{
+                .tile_mode = static_cast<AmdGpu::TileMode>(mode),
+                .num_bits = bits,
+                .num_samples = 1,
+                .is_tiler = false,
+            };
+            {
+                std::scoped_lock lock{tiling_mutex};
+                if (tiling_pipelines.contains(key)) {
+                    continue;
+                }
+            }
+            auto pipeline = CreateTilingPipeline(key);
+            std::scoped_lock lock{tiling_mutex};
+            tiling_pipelines.try_emplace(key, std::move(pipeline));
+        }
+    });
 }
 
-TileManager::~TileManager() = default;
+TileManager::~TileManager() {
+    if (prewarm_thread.joinable()) {
+        prewarm_thread.join();
+    }
+}
 
 vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler) {
     const TilingKey key{
@@ -93,9 +124,27 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
         .num_samples = info.num_samples,
         .is_tiler = is_tiler,
     };
-    if (const auto it = tiling_pipelines.find(key); it != tiling_pipelines.end()) {
-        return *it->second;
+    {
+        std::scoped_lock lock{tiling_mutex};
+        if (const auto it = tiling_pipelines.find(key); it != tiling_pipelines.end()) {
+            return *it->second;
+        }
     }
+    auto pipeline = CreateTilingPipeline(key);
+    std::scoped_lock lock{tiling_mutex};
+    // The prewarm thread may have built the same pipeline meanwhile; the map's node is stable.
+    return *tiling_pipelines.try_emplace(key, std::move(pipeline)).first->second;
+}
+
+vk::UniquePipeline TileManager::CreateTilingPipeline(const TilingKey& key) const {
+    // Image infos always take their array mode from the tile mode (image_info.cpp).
+    const struct {
+        AmdGpu::TileMode tile_mode;
+        AmdGpu::ArrayMode array_mode;
+        u32 num_bits;
+        u32 num_samples;
+    } info{key.tile_mode, AmdGpu::GetArrayMode(key.tile_mode), key.num_bits, key.num_samples};
+    const bool is_tiler = key.is_tiler;
 
     const auto device = instance.GetDevice();
     const auto micro_tile_mode = AmdGpu::GetMicroTileMode(info.tile_mode);
@@ -187,10 +236,8 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
         device.createComputePipelineUnique(VK_NULL_HANDLE, compute_pipeline_ci);
     ASSERT_MSG(result == vk::Result::eSuccess, "Detiler pipeline creation failed {}",
                vk::to_string(result));
-    const auto handle = *pipeline;
-    tiling_pipelines.emplace(key, std::move(pipeline));
     device.destroyShaderModule(module);
-    return handle;
+    return std::move(pipeline);
 }
 
 void TileManager::RecordTilingDispatch(vk::Pipeline pipeline, const vk::DescriptorBufferInfo& tiled,

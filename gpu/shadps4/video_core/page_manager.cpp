@@ -226,6 +226,53 @@ struct PageManager::Impl {
         release_pending();
     }
 
+    // resogun: puts the watches back on the watched pages in a range whose host protection the
+    // guest has just changed (its protect reaches the host pages as they are, watched or not).
+    // Watch counts are unchanged; pages nobody watches keep the guest's protection.
+    bool IsReadWatched(VAddr addr, u64 size) const {
+        const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
+        for (u64 page = addr >> PM_PAGE_BITS; page < page_end; ++page) {
+            if (cached_pages[page].num_read_watchers != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Reprotect(VAddr addr, u64 size) {
+        RENDERER_TRACE;
+        size_t page = addr >> PM_PAGE_BITS;
+        const u64 page_end = Common::DivCeil(addr + size, PM_PAGE_SIZE);
+        const auto lock_start = locks.begin() + (page / PAGES_PER_LOCK);
+        const auto lock_end = locks.begin() + Common::DivCeil(page_end, PAGES_PER_LOCK);
+        Common::RangeLockGuard lk(lock_start, lock_end);
+        u64 run_begin = 0;
+        u64 run_pages = 0;
+        auto run_perms = Core::MemoryPermission::ReadWrite;
+        const auto release = [&] {
+            if (run_pages > 0) {
+                Protect(run_begin << PM_PAGE_BITS, run_pages << PM_PAGE_BITS, run_perms);
+                run_pages = 0;
+            }
+        };
+        for (; page != page_end; ++page) {
+            const auto perms = cached_pages[page].Perms();
+            if (perms == Core::MemoryPermission::ReadWrite) {
+                release();
+                continue;
+            }
+            if (run_pages > 0 && (perms != run_perms || run_begin + run_pages != page)) {
+                release();
+            }
+            if (run_pages == 0) {
+                run_begin = page;
+                run_perms = perms;
+            }
+            ++run_pages;
+        }
+        release();
+    }
+
     // resogun: one state per page of the 40-bit space is 512 MiB. A value-initialized std::array
     // wrote all of it (512 MiB resident from boot); zero pages from the OS stay unbacked until
     // the tracker touches them, which is only where the game's GPU data lies.
@@ -444,6 +491,14 @@ void PageManager::OnGpuMap(VAddr address, size_t size) {
 
 void PageManager::OnGpuUnmap(VAddr address, size_t size) {
     impl->OnUnmap(address, size);
+}
+
+void PageManager::Reprotect(VAddr addr, u64 size) const {
+    impl->Reprotect(addr, size);
+}
+
+bool PageManager::IsReadWatched(VAddr addr, u64 size) const {
+    return impl->IsReadWatched(addr, size);
 }
 
 template <bool track, bool is_read>

@@ -93,7 +93,9 @@ public:
     int ChangeBufferAttribute(VideoOutPort* port, s32 bufferIndex,
                               const BufferAttribute* attribute);
 
-    bool SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false);
+    /// resogun: press is runtime_press_submit's id of the button press this picture answers, or 0.
+    bool SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false,
+                    u32 press = 0);
 
 private:
     struct Request {
@@ -106,6 +108,9 @@ private:
         // queued it for the present thread (RESOGUN_FRAME_STATS flip latency).
         s64 submit_ns = 0;
         s64 queued_ns = 0;
+        // resogun: already handed to the presenter when queued (RESOGUN_EARLY_PRESENT).
+        bool presented = false;
+        u32 press = 0; // resogun: runtime_press_submit's id, or 0
 
         operator bool() const noexcept {
             return frame != nullptr;
@@ -116,7 +121,7 @@ private:
     void DrawBlankFrame(); // Video port out not open
     void DrawLastFrame();  // Used when there is no flip request
     void SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop = false,
-                            s64 submit_ns = 0);
+                            s64 submit_ns = 0, u32 press = 0);
     void PresentThread(std::stop_token token);
     /// resogun: runs presenter work (acquire, blit, vkQueuePresent) off the vblank thread, in
     /// order. Acquire and present block while the GPU is the bottleneck (much longer on NVIDIA);

@@ -58,6 +58,8 @@ private:
     struct Ring {
         std::vector<Block> blocks;
         size_t current = 0;
+        u64 block_size = 0; ///< resogun: requests above this get a dedicated buffer
+        u64 keep_blocks = 0; ///< resogun: blocks never trimmed
     };
 
     struct LargeBuffer {
@@ -82,7 +84,6 @@ private:
     Scheduler& scheduler;
 
     std::array<Ring, NUM_TYPES> rings;
-    u64 keep_blocks = 0; ///< resogun: ring blocks never trimmed
     std::array<std::vector<LargeBuffer>, NUM_TYPES> large_caches;
     u64 frame = 0;
 };

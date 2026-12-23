@@ -33,6 +33,18 @@ static void test_http(void) {
     assert(req>conn && http_headers(req,&header,&size)==HTTP_NETWORK && http_headers(req,NULL,&size)==HTTP_INVALID_VALUE);
 }
 
+/* A reply over its route's limit fails in the game, so each limit must hold the largest valid one. */
+static void test_score_route_limits(void) {
+    unsigned distribution=0, tournament=0;
+    for (size_t i=0;i<sizeof replay_routes/sizeof *replay_routes;++i) {
+        const ReplayRoute *route=&replay_routes[i];
+        if (route->path && !strcmp(route->path,SCORE_DISTRIBUTION_PATH)) distribution=route->response_max;
+        if (route->path && !strcmp(route->path,NATIONAL_SCORE_LIST_PATH)) tournament=route->response_max;
+    }
+    assert(distribution==32+10000); /* the game copies 10000 bytes of text, never more */
+    assert(tournament>=44+100*96 && tournament<=0xa2800); /* 100 rows with 16-letter names; its buffer */
+}
+
 static void test_np(void) {
     /* Signed out: contexts are refused, so their requests never exist. */
     assert(signed_out()==NP_SIGNED_OUT && community_no_id()==COMMUNITY_INVALID_ID);
@@ -120,6 +132,7 @@ static void test_rtc_parse(void) {
 
 int main(void) {
     test_http();
+    test_score_route_limits();
     test_np();
     test_dialogs();
     test_camera();

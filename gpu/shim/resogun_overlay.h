@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 #include "common/types.h"
@@ -26,6 +27,12 @@ bool HandleEvent(const SDL_Event& event);
 
 /// Start-up loading screen (pipeline cache warm-up): `total` 0 shows no count.
 void SetLoading(bool active, u32 done, u32 total);
+/// The same screen while shaders are prepared before play: how much is done (0 to 1) and the seconds
+/// left (-1: not known yet; -2: still looking through the game's files). Escape or Circle (B) asks to stop.
+void SetPreparing(bool active, float done, double seconds_left);
+bool PreparingStopAsked();
+/// Window thread: called when the player closes the window while shaders are prepared.
+void OnPreparingClosed(std::function<void()> callback);
 /// Background cache warm-up: a small corner note while the game runs; `total` 0 hides it.
 void SetBackgroundLoading(u32 done, u32 total);
 /// Saved shaders read into memory at start (any thread): a lower-right note; `total` 0 hides it.

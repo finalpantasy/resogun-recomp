@@ -424,6 +424,7 @@ static void *host_thread(void *arg) {
     uint64_t next_scan=0, rumble_sent[PADS]={0};
     uint32_t rumble_serial[PADS]={0}, light_serial[PADS]={0};
     uint8_t connected_count[PADS]={0};
+    bool cross_down=false;
     for (;;) {
         const uint64_t start=now_us();
         read_inject();
@@ -435,6 +436,9 @@ static void *host_thread(void *arg) {
             host_read(&d[i],i,g[i],connected_count[i]);
             menu_buttons(&d[i],i,g[i],start);
         }
+        const bool cross=((d[0].buttons|injected[0].buttons) & BTN_CROSS)!=0; /* injected: this thread writes it */
+        if (cross && !cross_down) runtime_press_down(start);
+        cross_down=cross;
         pthread_mutex_lock(&host_lock);
         memcpy(host_sample,d,sizeof(d));
         __typeof__(rumble) r; __typeof__(light) l;
@@ -716,7 +720,9 @@ static void sample_live(PadData *d, int slot) {
 
 static void sample(PadData *d, int slot) {
     sample_live(d,slot);
-    if (!slot) record_sample(d); /* what the guest receives, whatever its source */
+    if (slot) return;
+    record_sample(d); /* what the guest receives, whatever its source */
+    runtime_press_read((d->buttons & BTN_CROSS)!=0,now_us());
 }
 
 /* settings.ini (RESOGUN_CONFIG names the file) and environment overrides, read once at pad open:

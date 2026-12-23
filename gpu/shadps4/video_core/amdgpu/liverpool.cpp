@@ -547,6 +547,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb,
                 YIELD_CE();
                 RESUME_CE(task);
             }
+            // resogun: a finished task stays suspended, with its command copy, until destroyed.
+            task.handle.destroy();
             break;
         }
         default:
@@ -1226,16 +1228,17 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
                 ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
                 ASSERT(!write_data->wr_one_addr.Value());
+                // resogun: the payload alone (`count` also covers the control and address words).
+                const u32 num_bytes = write_data->Size();
                 if (rasterizer) {
                     // In order with the draws (on the draw recording thread when in use).
                     if (rasterizer->RunInOrder(&RunWriteData, header, (count + 1) * sizeof(u32),
                                                ResogunToggle::PipelinedMemoryWrites)) {
-                        NotePendingWrite(*write_data, (count - 2) * sizeof(u32));
-                        rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(),
-                                                        (count - 2) * sizeof(u32));
+                        NotePendingWrite(*write_data, num_bytes);
+                        rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(), num_bytes);
                     }
                 } else {
-                    std::memcpy(write_data->Address<u64*>(), write_data->data, (count - 2) * 4);
+                    std::memcpy(write_data->Address<u64*>(), write_data->data, num_bytes);
                 }
                 break;
             }
@@ -1381,6 +1384,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     YIELD_GFX();
                     RESUME_GFX(task);
                 }
+                task.handle.destroy(); // resogun: frees the command copy as well
                 break;
             }
             case PM4ItOpcode::IncrementDeCounter: {
@@ -1546,6 +1550,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 YIELD_ASC(vqid);
                 RESUME_ASC(task, vqid);
             }
+            task.handle.destroy(); // resogun
             break;
         }
         case PM4ItOpcode::DmaData: {

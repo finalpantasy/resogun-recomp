@@ -9,7 +9,16 @@
 #include <windows.h>
 #endif
 
+static thread_local bool assert_throws = false;
+
+void SetAssertThrows(bool throws) {
+    assert_throws = throws;
+}
+
 void assert_fail_impl() {
+    if (assert_throws) {
+        throw std::runtime_error("the translator refused it");
+    }
     std::fflush(stdout);
 #ifdef _WIN32
     // Return addresses relative to the executable survive ASLR and can be symbolized offline:

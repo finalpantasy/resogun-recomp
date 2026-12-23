@@ -68,6 +68,13 @@ static bool IgnoresExecMask(const GcnInst& inst) {
     return false;
 }
 
+// resogun: an instruction that runs once for the whole wave, not per lane.
+static bool IsScalarInstruction(const GcnInst& inst) {
+    return inst.category == InstCategory::ScalarALU ||
+           inst.category == InstCategory::ScalarMemory ||
+           inst.category == InstCategory::FlowControl;
+}
+
 static std::optional<u32> ResolveSetPcTarget(std::span<const GcnInst> list, u32 setpc_index,
                                              std::span<const u32> pc_map) {
     if (setpc_index < 3) {
@@ -211,15 +218,75 @@ void CFG::SplitDivergenceScopes() {
                         --curr_end;
                     }
 
+                    const auto make_block = [&](s32 begin, s32 end, u32 num_predecessors) {
+                        Block* new_block = block_pool.Create();
+                        new_block->begin = index_to_pc[begin];
+                        new_block->end = index_to_pc[end];
+                        new_block->begin_index = begin;
+                        new_block->end_index = end;
+                        new_block->end_inst = inst_list[end];
+                        new_block->num_predecessors = num_predecessors;
+                        blocks.insert_before(next_blk, *new_block);
+                        return new_block;
+                    };
+
+                    // resogun: scalar instructions run for the whole wave whatever EXEC holds.
+                    // One the compiler scheduled between exec-masked instructions must not go in
+                    // the divergence block, or lanes outside EXEC skip it and keep stale SGPRs and
+                    // SCC. In a readfirstlane waterfall loop that updates its remaining-lanes mask
+                    // with S_ANDN2_B64 there and repeats on SCC, lanes that were not picked would
+                    // keep the SCC from before the loop and could leave it unprocessed. So split
+                    // the scope at each run of scalar instructions: the run goes in a gate block
+                    // that every lane executes and that enters the next masked part on EXEC.
+                    Block* first_block = nullptr; // First masked part, entered from the parent.
+                    Block* first_gate = nullptr;  // The parent's way around first_block.
+                    Block* gate = nullptr;        // Gate in front of the next masked part.
+                    for (s32 i = curr_begin; i < curr_end;) {
+                        if (!IsScalarInstruction(inst_list[i])) {
+                            ++i;
+                            continue;
+                        }
+                        // curr_end is exec-masked, so the run ends before it.
+                        s32 run_end = i;
+                        bool has_effect = false;
+                        while (IsScalarInstruction(inst_list[run_end])) {
+                            has_effect |= inst_list[run_end].category != InstCategory::FlowControl;
+                            ++run_end;
+                        }
+                        if (has_effect) {
+                            Block* part = make_block(curr_begin, i - 1, 1);
+                            Block* next_gate = make_block(i, run_end - 1, 2);
+                            part->cond = IR::Condition::True;
+                            part->branch_true = next_gate;
+                            part->branch_false = nullptr;
+                            if (gate) {
+                                gate->cond = IR::Condition::Execnz;
+                                gate->end_class = EndClass::Branch;
+                                gate->branch_true = part;
+                                gate->branch_false = next_gate;
+                            } else {
+                                first_block = part;
+                                first_gate = next_gate;
+                            }
+                            gate = next_gate;
+                            curr_begin = run_end;
+                        }
+                        i = run_end;
+                    }
+
                     // Create a new block for the divergence scope.
-                    Block* block = block_pool.Create();
-                    block->begin = index_to_pc[curr_begin];
-                    block->end = index_to_pc[curr_end];
-                    block->begin_index = curr_begin;
-                    block->end_index = curr_end;
-                    block->end_inst = inst_list[curr_end];
-                    block->num_predecessors = 1;
-                    blocks.insert_before(next_blk, *block);
+                    Block* block = make_block(curr_begin, curr_end, 1);
+                    if (gate) {
+                        gate->cond = IR::Condition::Execnz;
+                        gate->end_class = EndClass::Branch;
+                        gate->branch_true = block;
+                    } else {
+                        first_block = block;
+                    }
+                    // The block that fails to enter the last masked part.
+                    Block* skip_from = gate ? gate : &*blk;
+                    Block* parent_branch_false = blk->branch_false;
+                    curr_begin = first_block->begin_index;
 
                     // If we are inside the parent block, make an epilogue block and jump to it.
                     if (curr_end != blk->end_index) {
@@ -232,7 +299,7 @@ void CFG::SplitDivergenceScopes() {
                         epi_block->cond = blk->cond;
                         epi_block->end_class = blk->end_class;
                         epi_block->branch_true = blk->branch_true;
-                        epi_block->branch_false = blk->branch_false;
+                        epi_block->branch_false = parent_branch_false;
                         epi_block->num_predecessors = 2;
                         blocks.insert_before(next_blk, *epi_block);
 
@@ -243,7 +310,7 @@ void CFG::SplitDivergenceScopes() {
 
                         // If the parent block fails to enter divergence block make it jump to
                         // epilogue too
-                        blk->branch_false = epi_block;
+                        skip_from->branch_false = epi_block;
                     } else {
                         // No epilogue block is needed since the divergence block
                         // also ends the parent block. Inherit the end condition.
@@ -255,8 +322,11 @@ void CFG::SplitDivergenceScopes() {
 
                         // If the parent block didn't enter the divergence scope
                         // have it jump directly to the next one
-                        blk->branch_false = blk->branch_true;
+                        skip_from->branch_false = blk->branch_true;
                         blk->branch_true->num_predecessors++;
+                    }
+                    if (first_gate) {
+                        blk->branch_false = first_gate;
                     }
 
                     // Shrink parent block to end right before curr_begin
@@ -267,7 +337,7 @@ void CFG::SplitDivergenceScopes() {
                     blk->end_inst = inst_list[curr_begin];
                     blk->cond = IR::Condition::Execnz;
                     blk->end_class = EndClass::Branch;
-                    blk->branch_true = block;
+                    blk->branch_true = first_block;
                 }
                 // Reset scope begin.
                 curr_begin = -1;

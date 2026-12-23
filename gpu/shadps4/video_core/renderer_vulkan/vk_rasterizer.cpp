@@ -34,7 +34,12 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+extern "C" void runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
+
 namespace Vulkan {
+
+/// resogun: the page manager AmdGpu::read_shader_memory asks which pages would fault.
+static const VideoCore::PageManager* shader_memory_pages = nullptr;
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -64,6 +69,17 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     memory->SetRasterizer(this);
 
     GpuProfiler::Init(instance, scheduler);
+    // resogun: shader header searches read read-protected pages from the backing, without a
+    // fault (AmdGpu::read_shader_memory): a read fault downloads a 512 KiB window of GPU writes.
+    shader_memory_pages = &page_manager;
+    AmdGpu::read_shader_memory = [](const void* address, void* out, std::size_t size) {
+        const VAddr addr = reinterpret_cast<VAddr>(address);
+        if (!shader_memory_pages || !shader_memory_pages->IsReadWatched(addr, size)) {
+            return false;
+        }
+        runtime_memory_read_backing(addr, out, size);
+        return true;
+    };
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
@@ -306,7 +322,44 @@ void Rasterizer::EliminateFastClear() {
 // resogun: two-stage draw pipeline (vk_draw_pipe.h). Packet layout, 8-byte aligned parts:
 // DrawPacket, u16 block indices, u32 block words (RegDirty::BlockWords each), then per stage a
 // PacketStage with its user data and flattened user data, then (verification) the full file.
+extern "C" int resogun_shader_pop_in(void); // gpu/resogun_gpu.h
+
 namespace {
+// resogun: a direct draw whose deferred pipeline is still building waits for it on the recording
+// thread within a budget per GPU frame, shared by that frame's draws; once spent, such draws are
+// left out until their pipeline exists (it keeps building on its worker). Only depth-tested
+// draws qualify (Rasterizer::Draw). A first launch then
+// shows objects appearing a few frames late instead of freezing: on hole 1 with empty caches the
+// recording thread waited 47 s, up to 7 s in one frame (a fragment shader takes the NVIDIA driver
+// about 290 ms). Draws to a target's first frame of use always wait (DrawsFreshTarget): a target
+// drawn once, then sampled, would otherwise keep the gap. Opt-in (settings.ini shader_pop_in,
+// off by default): the objects popping in, and a brief flash on the first shot, were plain to
+// see. RESOGUN_PIPELINE_WAIT_MS sets the budget (default 4).
+bool WaitDeferredPipeline(const GraphicsPipeline& pipeline) {
+    static const s64 budget_ns = [] {
+        const char* env = std::getenv("RESOGUN_PIPELINE_WAIT_MS");
+        const long ms = env && *env ? std::strtol(env, nullptr, 10) : 4;
+        return s64(std::max(0L, ms)) * 1'000'000;
+    }();
+    if (!resogun_shader_pop_in() || pipeline.HandlesReady()) {
+        return true;
+    }
+    thread_local u64 frame = ~u64{};
+    thread_local s64 spent_ns = 0;
+    const u64 now_frame = ResogunStats::gpu_frames.load(std::memory_order_relaxed);
+    if (now_frame != frame) {
+        frame = now_frame;
+        spent_ns = 0;
+    }
+    const s64 left = std::max<s64>(0, budget_ns - spent_ns);
+    const auto started = std::chrono::steady_clock::now();
+    const bool ready = pipeline.WaitHandlesFor(std::chrono::nanoseconds{left});
+    spent_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - started)
+                    .count();
+    return ready;
+}
+
 enum class PacketKind : u32 { Draw, Task, Dispatch, Special, Indirect, IndirectDispatch };
 struct TaskPacket {
     PacketKind kind;
@@ -320,6 +373,7 @@ struct DrawPacket {
     u32 index_offset;
     u8 is_indexed;
     u8 regs_reset;
+    u8 may_skip;
     u16 num_blocks;
     u32 num_stages;
     u32 verify;
@@ -605,6 +659,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     packet.index_offset = index_offset;
     packet.is_indexed = is_indexed;
     packet.regs_reset = dirty.reset;
+    packet.may_skip = post_may_skip;
     packet.num_blocks = static_cast<u16>(num_blocks);
     packet.num_stages = num_stages;
     packet.verify = verify;
@@ -809,7 +864,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
                                 packet.is_indexed, *indirect);
     } else {
         self.DrawRecord(static_cast<const GraphicsPipeline*>(packet.pipeline), packet.prepared,
-                        packet.is_indexed, packet.index_offset);
+                        packet.is_indexed, packet.index_offset, packet.may_skip != 0);
     }
     Shader::Info::num_ud_snapshots = 0;
     self.num_ring_stages = 0;
@@ -917,8 +972,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             return;
         }
     }
-    const GraphicsPipeline* pipeline =
-        pipeline_cache.GetGraphicsPipeline({}, prepared, DrawsFreshTarget());
+    const bool fresh = DrawsFreshTarget();
+    // resogun: only depth-tested draws (scene geometry) may be left out while their pipeline
+    // builds. Leaving out a pass without depth (post-processing, composites) blacked out the
+    // whole frame for a moment.
+    const bool may_skip = !fresh && Regs().depth_control.depth_enable;
+    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared, fresh);
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     if (prepared) {
         draw_prep->Count(pipeline != nullptr &&
@@ -930,10 +989,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         return;
     }
     if (pipelined && FilterDrawPasses()) {
+        post_may_skip = may_skip;
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
+        post_may_skip = false;
         return;
     }
-    DrawRecord(pipeline, used_prepared, is_indexed, index_offset);
+    DrawRecord(pipeline, used_prepared, is_indexed, index_offset, may_skip);
 }
 
 void Rasterizer::DiagPassBoundary(bool force) {
@@ -967,7 +1028,7 @@ void Rasterizer::DiagPassBoundary(bool force) {
 }
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
-                            bool is_indexed, u32 index_offset) {
+                            bool is_indexed, u32 index_offset, bool may_skip) {
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
@@ -1042,6 +1103,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         vk::Pipeline bound = handle;
         vk::Pipeline squared = square;
         if (deferred) {
+            if (may_skip && !WaitDeferredPipeline(*deferred)) {
+                ResogunStats::handle_skips.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             deferred->WaitHandles();
             bound = deferred->Handle();
             squared = square_allowed ? deferred->SquarePassHandle() : vk::Pipeline{};
@@ -1662,10 +1727,13 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             }
             set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                               stage->samplers.size());
+            const auto start = stage->StageStart(binding);
+            binding = start;
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
             BindBuffers(*stage, prepared, binding, push_data, set_write_index);
             BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
+            binding = Shader::Info::StageEnd(start, binding);
             uses_dma |= stage->uses_dma;
         }
     } else {
@@ -1691,6 +1759,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             const u32 num_descriptors =
                 num_buffers + static_cast<u32>(stage->images.size() + stage->samplers.size());
             set_writes.resize(set_writes.size() + num_descriptors);
+            const auto start = stage->StageStart(binding);
+            binding = start;
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
             buffer_stages[task.count] = {stage, prepared, binding, set_write_index};
@@ -1702,6 +1772,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             ++task.count;
             binding.buffer += num_buffers;
             binding.unified += num_descriptors;
+            binding = Shader::Info::StageEnd(start, binding);
             set_write_index += num_descriptors;
             uses_dma |= stage->uses_dma;
         }
@@ -2156,7 +2227,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                      constant_ring->Data(ring->offset), ring->size);
             }
             if (!desc.IsSpecial()) {
-                push_data.AddOffset(binding.buffer, 0);
+                push_data.AddOffset(
+                    binding.buffer, 0,
+                    desc.known_stride != 0 &&
+                        (prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage))
+                                .stride == 0);
             }
             buffer_infos.emplace_back(constant_ring->Handle(), ring->offset, ring->size);
             if (camera_watch && !draw_camera.valid && stage.sw_stage == Shader::SwStage::Vertex) {
@@ -2239,7 +2314,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
                                 stage.pgm_hash);
                 }
-                push_data.AddOffset(binding.buffer, adjust);
+                push_data.AddOffset(binding.buffer, adjust,
+                                    desc.known_stride != 0 && vsharp.stride == 0);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
                 if (camera_watch && !draw_camera.valid && !desc.is_written &&
                     stage.sw_stage == Shader::SwStage::Vertex &&
@@ -3113,6 +3189,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     dynamic_state.CommitWith(instance.IsDepthBoundsSupported(),
                              instance.IsDynamicColorWriteMaskSupported(),
                              instance.IsAttachmentFeedbackLoopLayoutSupported(),
+                             instance.IsDynamicDepthClipUsed(),
                              [&](auto&& command) { scheduler.Record(std::move(command)); });
 }
 
@@ -3400,6 +3477,7 @@ void Rasterizer::UpdateRasterizationState() const {
     const auto& regs = Regs();
     auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.SetLineWidth(regs.line_control.Width());
+    dynamic_state.SetDepthClipEnabled(regs.clipper_control.ZclipEnable());
 }
 
 void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) const {

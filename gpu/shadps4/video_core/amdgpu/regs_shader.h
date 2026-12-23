@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
+#include <cstring>
+
 #include "common/assert.h"
 #include "common/types.h"
 #include "shader_recompiler/params.h"
@@ -221,28 +225,47 @@ struct ComputeProgram {
     }
 };
 
-static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
+/// resogun: reads shader memory for SearchBinaryInfo without a page fault where pages are
+/// read-protected (set by the rasterizer; false: the bytes are read directly). In Everybody's
+/// Golf shader code shares a 512 KiB fault window with a buffer a compute shader writes: each
+/// header read faulted, waited 9-63 ms for the GPU and downloaded 256 KiB nobody read.
+inline bool (*read_shader_memory)(const void* address, void* out, std::size_t size) = nullptr;
+
+inline void ReadShaderMemory(const void* address, void* out, std::size_t size) {
+    if (!read_shader_memory || !read_shader_memory(address, out, size)) {
+        std::memcpy(out, address, size);
+    }
+}
+
+inline BinaryInfo SearchBinaryInfo(const u32* code) {
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
-    if (code[0] == token_mov_vcchi) {
-        const auto* info = std::bit_cast<const BinaryInfo*>(code + (code[1] + 1) * 2);
-        if (info->Valid()) {
-            return *info;
+    u32 head[2];
+    ReadShaderMemory(code, head, sizeof(head));
+    BinaryInfo info;
+    if (head[0] == token_mov_vcchi) {
+        ReadShaderMemory(code + (head[1] + 1) * 2, &info, sizeof(info));
+        if (info.Valid()) {
+            return info;
         }
     }
-    constexpr u32 signature_size = sizeof(BinaryInfo::signature_ref) / sizeof(u8);
     constexpr u32 search_limit = 0x4000;
-    const u32* end = code + search_limit;
-    for (const u32* it = code; it < end; ++it) {
-        if (const BinaryInfo* info = std::bit_cast<const BinaryInfo*>(it); info->Valid()) {
-            return *info;
+    constexpr u32 chunk = 0x400;
+    std::array<u32, chunk + sizeof(BinaryInfo) / sizeof(u32)> window;
+    for (u32 at = 0; at < search_limit; at += chunk) {
+        ReadShaderMemory(code + at, window.data(), sizeof(window));
+        for (u32 i = 0; i < chunk; ++i) {
+            std::memcpy(&info, window.data() + i, sizeof(info));
+            if (info.Valid()) {
+                return info;
+            }
         }
     }
     UNREACHABLE_MSG("Shader binary info not found.");
 }
 
-static constexpr Shader::ShaderParams GetParams(const auto& sh) {
+inline Shader::ShaderParams GetParams(const auto& sh) {
     const auto* code = sh.template Address<u32*>();
-    const auto& bininfo = SearchBinaryInfo(code);
+    const auto bininfo = SearchBinaryInfo(code);
     return {
         .user_data = sh.user_data,
         .code = std::span{code, bininfo.length / sizeof(u32)},

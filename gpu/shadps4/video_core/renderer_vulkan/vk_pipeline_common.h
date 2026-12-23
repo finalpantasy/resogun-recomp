@@ -80,10 +80,10 @@ protected:
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
     /// resogun: with split stage sets (Shader::Backend::SplitStageSets), set 1: the resources of
-    /// the graphics stages other than the fragment shader, whose bindings start at split_binding.
+    /// the graphics stages other than the fragment shader, whose writes come after the first split_writes.
     /// desc_layout is then set 0, the fragment shader's; only it may use push descriptors.
     vk::UniqueDescriptorSetLayout stage_desc_layout;
-    u32 split_binding{};
+    u32 split_writes{};
     bool split_sets{};
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};

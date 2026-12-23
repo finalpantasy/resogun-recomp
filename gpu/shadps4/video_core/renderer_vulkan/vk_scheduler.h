@@ -141,6 +141,7 @@ struct DynamicState {
         bool color_write_masks : 1;
         bool line_width : 1;
         bool feedback_loop_enabled : 1;
+        bool depth_clip_enabled : 1;
     } dirty_state{};
 
     Viewports viewports{};
@@ -178,6 +179,7 @@ struct DynamicState {
     ColorWriteMasks color_write_masks{};
     float line_width{};
     bool feedback_loop_enabled{};
+    bool depth_clip_enabled{};
 
     /// Commits the dynamic state to the provided command buffer (a null one only clears the
     /// flags that committing clears).
@@ -188,7 +190,7 @@ struct DynamicState {
     /// the flags it emitted. Flags whose test is disabled stay dirty, as in Commit.
     template <typename Emit>
     void CommitWith(bool depth_bounds_supported, bool color_write_mask_supported,
-                    bool feedback_loop_supported, Emit&& emit) {
+                    bool feedback_loop_supported, bool depth_clip_dynamic, Emit&& emit) {
         using Face = vk::StencilFaceFlagBits;
         if (dirty_state.viewports) {
             dirty_state.viewports = false;
@@ -341,6 +343,12 @@ struct DynamicState {
             dirty_state.line_width = false;
             emit([v = line_width](vk::CommandBuffer c) { c.setLineWidth(v); });
         }
+        if (dirty_state.depth_clip_enabled) {
+            dirty_state.depth_clip_enabled = false;
+            if (depth_clip_dynamic) {
+                emit([v = depth_clip_enabled](vk::CommandBuffer c) { c.setDepthClipEnableEXT(v); });
+            }
+        }
         if (dirty_state.feedback_loop_enabled && feedback_loop_supported) {
             dirty_state.feedback_loop_enabled = false;
             emit([v = feedback_loop_enabled](vk::CommandBuffer c) {
@@ -402,6 +410,14 @@ struct DynamicState {
         dirty_state.color_write_masks = true;
         dirty_state.line_width = true;
         dirty_state.feedback_loop_enabled = true;
+        dirty_state.depth_clip_enabled = true;
+    }
+
+    void SetDepthClipEnabled(bool enabled) {
+        if (depth_clip_enabled != enabled) {
+            depth_clip_enabled = enabled;
+            dirty_state.depth_clip_enabled = true;
+        }
     }
 
     void SetViewports(const Viewports& viewports_) {

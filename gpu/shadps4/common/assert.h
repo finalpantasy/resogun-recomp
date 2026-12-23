@@ -12,6 +12,9 @@
 // everywhere. So let's just move the handling of the failed assert to a single cpp file.
 
 void assert_fail_impl();
+/// resogun: on this thread a failed assertion throws std::runtime_error instead of stopping the port
+/// (shaders prepared from a guess, which nothing depends on).
+void SetAssertThrows(bool throws);
 [[noreturn]] void unreachable_impl();
 
 #ifdef _MSC_VER

@@ -59,6 +59,7 @@ struct AsyncShaderCompilation {
     bool initial{};
     Program* program{};
     u64 since{}; ///< GPU frame it was queued in
+    double translate_ms{}; ///< of the first half, on the capture thread
     ~AsyncShaderCompilation() {
         ir.reset();
         if (pools) {
@@ -88,6 +89,12 @@ struct DeferredGraphicsBuild {
     GraphicsPipeline* pipeline{};
 };
 
+// resogun: the hash of the translation saved for `module`, with which a damaged file is noticed. Not
+// known for a patched shader, whose module is not the translation.
+static u64 SavedContent(vk::ShaderModule module) {
+    return EmulatorSettings.IsPatchShaders() ? 0 : ShaderModuleHash(module);
+}
+
 // resogun: a deferred pipeline whose build failed has no handle; its draws are skipped until
 // PublishGraphics hands the key to the GPU-thread retry.
 static const GraphicsPipeline* Usable(const GraphicsPipeline* pipeline) {
@@ -104,7 +111,7 @@ constexpr static std::array DescriptorHeapSizes = {
     vk::DescriptorPoolSize{vk::DescriptorType::eSampler, 1024},
 };
 
-static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsOutputControl& ctl) {
+u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsOutputControl& ctl) {
     u32 num_outputs = 0;
 
     if (ctl.vs_out_misc_enable) {
@@ -341,6 +348,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     sel.regs = &liverpool->regs;
     // resogun: per-stage descriptor sets with pipeline libraries (Backend::SplitStageSets).
     Shader::Backend::SplitStageSets() = instance.IsGraphicsPipelineLibraryEnabled();
+    {
+        const char* env = std::getenv("RESOGUN_MERGE_ARRAYS");
+        Shader::MergeOneLayerArrays() =
+            env && *env ? *env == '1' : instance.IsGraphicsPipelineLibraryEnabled();
+    }
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),
@@ -405,7 +417,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         }(),
         .needs_lds_barriers = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ||
                               instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
-        .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
+        // resogun: also where every offset is 0 (AMD), when shaders are prepared: the "one element"
+        // flag comes with them (BufferResource::known_stride).
+        .needs_buffer_offsets =
+            instance.StorageMinAlignment() > 4 || Shader::Backend::SplitStageSets(),
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
@@ -419,9 +434,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     {
         // RESOGUN_COMPILE_THREADS=N (1..16) overrides the count, for measurements.
         const char* threads_env = std::getenv("RESOGUN_COMPILE_THREADS");
+        // Half the threads, and three quarters (up to 12) above 8 threads: on a first visit the
+        // builds queued for a free worker (Everybody's Golf hole 1, empty caches, 16 threads: 6
+        // workers 51 s of pipeline waits and 630 s queued, 12 workers 39 s and 172 s). The
+        // workers run at low priority; 8 threads or fewer keep half, so weaker CPUs are as before.
+        const unsigned available = ResogunThreads::Available();
         const auto count = threads_env && std::atoi(threads_env) > 0
                                ? std::clamp(unsigned(std::atoi(threads_env)), 1u, 16u)
-                               : std::clamp(ResogunThreads::Available() / 2, 1u, 6u);
+                           : available <= 8 ? std::max(1u, available / 2)
+                                            : std::min(available * 3 / 4, 12u);
         const auto capture_count = std::min(2u, std::max(1u, ResogunThreads::Available() / 4));
         for (unsigned i = 0; i < count; ++i) {
             auto [result, worker_cache] = instance.GetDevice().createPipelineCacheUnique({});
@@ -445,6 +466,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 }
 
 PipelineCache::~PipelineCache() {
+    prepare_job.reset(); // its last builds may still run when the player skipped the rest
     if (pipeline_libraries) {
         pipeline_libraries->StopOptimizer();
     }
@@ -452,6 +474,7 @@ PipelineCache::~PipelineCache() {
     StopDiskPrefetch();
     StopBinaryConversion();
     FinishCompilations();
+    DestroyRealModules();
 }
 
 // resogun: shader/pipeline compile time on the GPU thread, reported by RESOGUN_FRAME_STATS.
@@ -600,6 +623,7 @@ bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage
         build->fetch.Capture(build->info);
         // resogun: the GPU thread waits for this translation, so a long one stalls the frame.
         const double translate_ms = capture.Elapsed() / 1e6;
+        build->translate_ms = translate_ms;
         if (translate_ms >= 100.0) {
             std::printf("Shader slow translate: %.0f ms, %#llx/%zu\n", translate_ms,
                         static_cast<unsigned long long>(build->info.pgm_hash), build->permutation);
@@ -634,13 +658,29 @@ bool PipelineCache::QueueShader(Program& program, HwStage stage, SwStage l_stage
                                  module_start - emit_start).count();
         DumpShader(build->code, build->info.pgm_hash, build->info.hw_stage, build->permutation, "bin");
         DumpShader(spv, build->info.pgm_hash, build->info.hw_stage, build->permutation, "spv");
+        DumpMiss(GetShaderName(build->info.hw_stage, build->info.pgm_hash, std::nullopt), spv);
         auto patch = GetShaderPatch(build->info.pgm_hash, build->info.hw_stage,
                                     build->permutation, "spv");
         build->module = CompileSPV(patch && EmulatorSettings.IsPatchShaders() ? *patch : spv,
                                     instance.GetDevice());
+        SetGuestName(build->module, GetShaderName(build->info.hw_stage, build->info.pgm_hash,
+                                                  std::nullopt));
+        const auto module_end = std::chrono::steady_clock::now();
         g_resogun_module_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now() - module_start).count();
+                                   module_end - module_start).count();
         ++g_resogun_async_shaders;
+        if (BuildLogEnabled()) {
+            const auto ms = [](auto from, auto to) {
+                return std::chrono::duration<double, std::milli>(to - from).count();
+            };
+            std::printf("Shader build: at %.2f s, %s, translate %.1f ms, emit %.1f ms, module %.2f "
+                        "ms, %zu words\n",
+                        BuildLogSeconds(),
+                        GetShaderName(build->info.hw_stage, build->info.pgm_hash, build->permutation)
+                            .c_str(),
+                        build->translate_ms, ms(emit_start, module_start),
+                        ms(module_start, module_end), spv.size());
+        }
         build->binary = std::move(spv);
         build->ir.reset();
         compiler_pools.Recycle(std::move(build->pools));
@@ -753,7 +793,7 @@ void PipelineCache::PublishShaders(bool wait) {
             }
             build->spec.info = &program->info;
             RegisterShaderMeta(program->info, build->spec.fetch_shader_data, build->spec,
-                               perm_hash, build->permutation);
+                               perm_hash, build->permutation, SavedContent(build->module));
             program->InsertPermut(build->module, std::move(build->spec), build->permutation);
             disk_stats.compiled += DiskShadersActive();
             build->module = nullptr;
@@ -1214,7 +1254,9 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                              ? regs.depth_buffer.stencil_info.format
                              : AmdGpu::DepthBuffer::StencilFormat::Invalid;
     key.depth_clamp_enable = !regs.depth_render_override.disable_viewport_clamp;
-    key.depth_clip_enable = regs.clipper_control.ZclipEnable();
+    // resogun: 1 while it is dynamic state, so that the key does not tell the draws apart.
+    key.depth_clip_enable =
+        instance.IsDynamicDepthClipUsed() || regs.clipper_control.ZclipEnable();
     key.clip_space = regs.clipper_control.clip_space;
     key.provoking_vtx_last = regs.polygon_control.provoking_vtx_last;
     key.prim_type = regs.primitive_type;
@@ -1452,6 +1494,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
+    DumpMiss(GetShaderName(info.hw_stage, info.pgm_hash, std::nullopt), spv);
 
     vk::ShaderModule module;
 
@@ -1464,6 +1507,7 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
         module = CompileSPV(spv, instance.GetDevice());
     }
 
+    SetGuestName(module, GetShaderName(info.hw_stage, info.pgm_hash, std::nullopt));
     RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
 
     const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
@@ -1480,6 +1524,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
     auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    if (hw_stage == HwStage::Fragment) {
+        Shader::FillUnboundTargets(params.hash, runtime_info.hw.fs);
+        Shader::NormalizeTargets(runtime_info.hw.fs, profile);
+    }
     if (sel.worker) {
         // resogun: draw-preparation worker: look up only, with the worker's own Info copy.
         auto& worker = *sel.worker;
@@ -1521,8 +1569,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
 
     auto it_pgm = program_cache.find(params.hash); // this thread is the only writer
-    if (it_pgm == program_cache.end() && DiskShadersActive() && LoadDiskProgram(params.hash)) {
-        it_pgm = program_cache.find(params.hash);
+    if (it_pgm == program_cache.end()) {
+        if (DiskShadersActive() && LoadDiskProgram(params.hash)) {
+            it_pgm = program_cache.find(params.hash);
+        }
+    } else if (!it_pgm->second->disk_loaded && DiskShadersActive()) {
+        LoadDiskProgram(params.hash);
+        it_pgm->second->disk_loaded = true;
     }
     bool compile_async = AsyncCompilation() && hw_stage != HwStage::Compute &&
                          !sel.regs->stage_enable.hs_en && !EmulatorSettings.IsShaderCollect();
@@ -1591,7 +1644,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
         const auto perm_hash = HashCombine(params.hash, 0);
 
-        RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, 0);
+        RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, 0,
+                           SavedContent(module));
         new_program->AddPermut(module, std::move(spec));
         new_program->info_template = std::make_unique<Shader::Info>(new_program->info);
         Program* program = new_program.get();
@@ -1631,7 +1685,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (it != program->modules.end()) {
         program->last_used = std::distance(program->modules.begin(), it);
         // resogun: a saved permutation gets its module on first use (LoadDiskProgram).
-        if (it->on_disk && !CreateDiskModule(params.hash, *program, program->last_used)) {
+        const bool unreadable = it->module && IsUnreadable(it->module);
+        if (unreadable) {
+            DropUnreadable(params.hash, *program, program->last_used);
+        }
+        if (unreadable ||
+            (it->on_disk && !CreateDiskModule(params.hash, *program, program->last_used))) {
             it = program->modules.end();
             perm_idx = NewPermutationIndex(*program);
             perm_hash = HashCombine(params.hash, perm_idx);
@@ -1649,6 +1708,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             return build->spec == spec;
         });
         if (pending == program->pending.end()) {
+            NoteNewPermutation(*program, spec);
             if (QueueShader(*program, hw_stage, sw_stage, params, runtime_info, binding, perm_idx,
                             false, spec)) {
                 pending = std::prev(program->pending.end());
@@ -1679,7 +1739,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             return {};
         }
 
-        RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+        RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx,
+                           SavedContent(module));
         disk_stats.compiled += DiskShadersActive();
         {
             std::unique_lock lk{programs_mutex};

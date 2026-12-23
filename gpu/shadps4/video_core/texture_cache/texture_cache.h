@@ -137,8 +137,11 @@ public:
 
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages();
+    /// resogun: bytes_only waits only for copies that share bytes with the range, not merely a
+    /// page: for readers that go through the backing view, which a pending page does not fault.
     bool ResolveReadbacks(VAddr address, u64 size, bool assume_locks = true,
-                          ReadbackSource source = ReadbackSource::Unknown);
+                          ReadbackSource source = ReadbackSource::Unknown,
+                          bool bytes_only = false);
     void CancelReadbacks(VAddr address, u64 size, bool exact = false);
     // resogun: whether a guest-view read of the range would fault on a pending readback, for
     // readers that go through the backing view instead.
@@ -195,7 +198,8 @@ public:
         constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
         constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
         constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
-        return (flags & (Dirty | Registered | Aliased)) == Registered &&
+        constexpr u32 Ramp = static_cast<u32>(ImageFlagBits::RampSibling);
+        return (flags & (Dirty | Registered | Aliased | Ramp)) == Registered &&
                !has_backing_writes.load(std::memory_order_acquire) &&
                image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
                image.lru_touched_tick == gc_tick;
@@ -213,9 +217,11 @@ public:
                                   .load(std::memory_order_acquire);
             constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
             constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
-            // Images sharing memory with another take the locked path: SynchronizeAlias.
+            // Images sharing memory with another take the locked path: SynchronizeAlias and
+            // SynchronizeRamp.
             constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
-            if ((flags & (Dirty | Registered | Aliased)) == Registered &&
+            constexpr u32 Ramp = static_cast<u32>(ImageFlagBits::RampSibling);
+            if ((flags & (Dirty | Registered | Aliased | Ramp)) == Registered &&
                 !has_backing_writes.load(std::memory_order_acquire) &&
                 image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
                 image.lru_touched_tick == gc_tick) {
@@ -229,6 +235,7 @@ public:
         TouchImage(image);
         RefreshImage(image);
         SynchronizeAlias(image_id);
+        SynchronizeRamp(image_id);
     }
 
     /// resogun: a GPU write to the image (render target, storage): images sharing its memory
@@ -488,6 +495,10 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    /// resogun: gc_tick at each of the last seconds (steady clock, by second modulo the size), so
+    /// the collector can tell which images went unused for a number of seconds.
+    std::array<u64, 128> gc_tick_at_second{};
+    u64 gc_last_second = 0;
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
@@ -504,6 +515,12 @@ private:
     const bool stale_readbacks = deferred_readbacks && [] {
         const char* value = std::getenv("RESOGUN_STALE_READBACK");
         return value && value[0] == '1';
+    }();
+    /// resogun: CPU reads beside a pending copy on its edge page release that page as writes do
+    /// (ResolveReadbacks); RESOGUN_READBACK_EDGE_READS=0 makes them wait for the GPU again.
+    const bool edge_reads = [] {
+        const char* value = std::getenv("RESOGUN_READBACK_EDGE_READS");
+        return !value || value[0] != '0';
     }();
     template <bool track>
     void WatchReadback(VAddr address, u64 size);
@@ -591,6 +608,8 @@ private:
     template <typename Func>
     void ForEachAlias(const Image& image, Func&& func);
     void SynchronizeAlias(ImageId image_id);
+    /// resogun: copies a newer GPU write of the other image of a 1D/2D ramp pair (FindImage).
+    void SynchronizeRamp(ImageId image_id);
     [[nodiscard]] bool CommitAliasWriter(AliasState& state);
     void CopyAlias(ImageId src_id, ImageId dst_id, const Extent3D& extent);
     void InvalidateAlias(Image& image);

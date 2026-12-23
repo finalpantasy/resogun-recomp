@@ -46,6 +46,13 @@ public:
     template <bool track, bool is_read = false>
     void UpdatePageWatchersForRegion(VAddr base_addr, RegionBits& mask) const;
 
+    /// resogun: re-applies the watches' protection in a range the guest has just protected.
+    void Reprotect(VAddr addr, u64 size) const;
+
+    /// resogun: whether a page of the range is read-protected (a GPU write or pending readback
+    /// is watched there): a read would fault. Unlocked: a hint, exact once watches settle.
+    [[nodiscard]] bool IsReadWatched(VAddr addr, u64 size) const;
+
     /// Returns page aligned address.
     static constexpr VAddr GetPageAddr(VAddr addr) {
         return Common::AlignDown(addr, PM_PAGE_SIZE);
